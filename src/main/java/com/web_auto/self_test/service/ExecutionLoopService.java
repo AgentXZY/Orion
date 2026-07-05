@@ -57,7 +57,7 @@ public class ExecutionLoopService {
 				System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
 
 				// 1. Snapshot layout extraction
-				List<DomElement> elements = snapshotEngine.captureInteractiveElements(page);
+				List<DomElement> elements = snapshotEngine.captureInteractiveElements(page,goal);
 
 				// 2. Query LLM Client with current history context
 				AgentAction nextAction = llmClient.getNextAction(goal, currentUrl, elements, executionHistory);
@@ -84,8 +84,9 @@ public class ExecutionLoopService {
 					page.waitForTimeout(ThreadLocalRandom.current().nextInt(1000, 1800));
 
 				} catch (Exception e) {
-					System.err.println("⚠️ Step execution encountered an issue: " + e.getMessage());
-					executionHistory.add("FAILED: " + actionType + " (" + nextAction.getUid() + ")");
+				    String failReason = e.getMessage();
+				    System.err.println("⚠️ Step execution failed: " + failReason);
+				    executionHistory.add("FAILED: " + actionType + " (" + nextAction.getUid() + ") — " + failReason);
 				}
 			}
 
@@ -98,32 +99,59 @@ public class ExecutionLoopService {
 	// ── DECIDING THE ACITON ──────────────────────────────────────────────
 	
 	private void executeAction(Page page, AgentAction action, String act) {
-		switch (act) {
-		case "navigate" -> {
-			System.out.println("🌐 Anti-Bot Navigation to: " + action.getValue());
-			page.navigate(action.getValue());
-		}
-		case "click" -> {
-			Locator locator = locatorResolver.resolve(page, action.getUid());
-			locator.hover(); // Pre-hovering mimics natural human movement behavior paths
-			page.waitForTimeout(ThreadLocalRandom.current().nextInt(100, 300));
-			locator.click();
-		}
-		case "fill" -> {
-			Locator locator = locatorResolver.resolve(page, action.getUid());
-			typeHumanLike(locator, action.getValue());
-			// Auto-submit form block seamlessly
-			locator.press("Enter");
-		}
-		case "press" -> {
-			if (action.getUid() != null && !action.getUid().isBlank()) {
-				locatorResolver.resolve(page, action.getUid()).press(action.getValue());
-			} else {
-				page.keyboard().press(action.getValue());
-			}
-		}
-		default -> System.out.println("⚠️ Action rule unrecognized: " + act);
-		}
+	    switch (act) {
+	    case "navigate" -> {
+	        System.out.println("🌐 Anti-Bot Navigation to: " + action.getValue());
+	        page.navigate(action.getValue());
+	    }
+	    case "click" -> {
+	        Locator locator = validateAndGetLocator(page, action.getUid());
+	        locator.hover();
+	        page.waitForTimeout(ThreadLocalRandom.current().nextInt(100, 300));
+	        locator.click();
+	    }
+	    case "fill" -> {
+	        Locator locator = validateAndGetLocator(page, action.getUid());
+	        typeHumanLike(locator, action.getValue());
+	        locator.press("Enter");
+	    }
+	    case "press" -> {
+	        if (action.getUid() != null && !action.getUid().isBlank()) {
+	            Locator locator = validateAndGetLocator(page, action.getUid());
+	            locator.press(action.getValue());
+	        } else {
+	            page.keyboard().press(action.getValue());
+	        }
+	    }
+	    default -> System.out.println("⚠️ Action rule unrecognized: " + act);
+	    }
+	}
+	
+	// ── NEW VALIDATION METHOD ──────────────────────────────────────────────
+
+	private Locator validateAndGetLocator(Page page, String uid) {
+	    if (uid == null || uid.isBlank()) {
+	        throw new IllegalArgumentException("UID is null or blank");
+	    }
+	    
+	    Locator locator = locatorResolver.resolve(page, uid);
+	    
+	    // Check if element exists at all
+	    int count = locator.count();
+	    if (count == 0) {
+	        throw new RuntimeException("Element " + uid + " not found on page (stale or removed)");
+	    }
+	    
+	    // Check if visible and stable (not hidden, not animating)
+	    if (!locator.isVisible()) {
+	        throw new RuntimeException("Element " + uid + " exists but is not visible");
+	    }
+	    
+	    // Check if enabled
+	    if (!locator.isEnabled()) {
+	        throw new RuntimeException("Element " + uid + " exists but is disabled");
+	    }
+	    return locator;
 	}
 	
 	// ── STEALTH HELPER METHODS ──────────────────────────────────────────────

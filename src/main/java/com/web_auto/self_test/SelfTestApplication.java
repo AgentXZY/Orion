@@ -18,7 +18,10 @@ public class SelfTestApplication {
 	public CommandLineRunner testRunner(ExecutionLoopService executionLoopService) {
 		return args -> {
 			// Define your target goal task
-			String goal = "Open youtube and play kal ho na ho song";
+//			String goal = "Open youtube and play kal ho na ho song";
+//			String goal = "Play the best football scores of cr7 on youtube";
+//			String goal = "I am planning to make a springboot project so download the zip file via spring initlizer site after adding the spring web and lombok dependency to it";
+			String goal = "download me the tlauncher minecraft from its official website";
 //			String goal = "open youtube and play jab we met full movie!" WORKED
 			
 			try {
