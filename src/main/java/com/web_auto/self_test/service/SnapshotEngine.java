@@ -1,16 +1,27 @@
 package com.web_auto.self_test.service;
 
 import java.util.List;
+import java.util.Set;
+
 import org.springframework.stereotype.Service;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.web_auto.self_test.model.DomElement;
 
+/**
+ * Snapshot Engine - v2.0 Pro
+ */
 @Service
 public class SnapshotEngine {
 
     private final ObjectMapper mapper = new ObjectMapper();
+
+    private static final Set<String> STRUCTURAL_TAGS = Set.of(
+        "body", "html", "main", "article", "section", 
+        "header", "footer", "nav", "aside"
+    );
 
     public List<DomElement> captureInteractiveElements(Page page) {
         try {
@@ -37,6 +48,14 @@ public class SnapshotEngine {
                             style.opacity !== '0';
                     }
 
+                    function isInViewport(el) {
+                        const rect = el.getBoundingClientRect();
+                        const vw = window.innerWidth || document.documentElement.clientWidth;
+                        const vh = window.innerHeight || document.documentElement.clientHeight;
+                        return !(rect.right < 0 || rect.bottom < 0 || 
+                                 rect.left > vw || rect.top > vh);
+                    }
+
                     function extractLabel(el) {
                         let text = safeTrim(el.innerText) ||
                             safeTrim(el.getAttribute('aria-label')) ||
@@ -49,13 +68,28 @@ public class SnapshotEngine {
                         return truncate(text, 80);
                     }
 
+                    function isSkipLink(el) {
+                        const text = extractLabel(el).toLowerCase();
+                        return (text.includes('skip') && text.includes('navigation')) ||
+                               text.includes('skip to') ||
+                               text.includes('skip to content') ||
+                               text.includes('skip to main');
+                    }
+
                     function shouldCapture(el) {
                         const tag = el.tagName.toLowerCase();
+
                         if (['body','html','main','article','section','header','footer','nav','aside'].includes(tag))
                             return false;
+
                         if (!isVisible(el)) return false;
 
-                        if (el.dataset.aetherId && seenUids.has(el.dataset.aetherId)) return false;
+                        if (!isInViewport(el)) return false;
+
+                        if (el.dataset.aetherId && seenUids.has(el.dataset.aetherId)) 
+                            return false;
+
+                        if (isSkipLink(el)) return false;
 
                         const text = extractLabel(el);
                         const isInteractive = ['button','a','input','textarea','select','label','summary'].includes(tag);
@@ -68,7 +102,8 @@ public class SnapshotEngine {
                             .filter(n => n.nodeType === 3)
                             .map(n => n.textContent.trim())
                             .join(' ');
-                        if (!text && directText.length === 0 && el.children.length > 0) return false;
+                        if (!text && directText.length === 0 && el.children.length > 0) 
+                            return false;
 
                         return true;
                     }
@@ -94,7 +129,7 @@ public class SnapshotEngine {
                             text: extractLabel(el),
                             placeholder: truncate(safeTrim(el.placeholder), 40),
                             ariaLabel: truncate(safeTrim(el.getAttribute('aria-label')), 40),
-                            value: truncate(safeTrim(safeTrim(el.value)), 40),
+                            value: truncate(safeTrim(el.value), 40),
                             enabled: !el.disabled && !el.getAttribute('disabled'),
                             href: href
                         });
@@ -141,7 +176,7 @@ public class SnapshotEngine {
             return elements;
 
         } catch (Exception e) {
-            throw new RuntimeException("SnapshotEngine failed", e);
+            throw new RuntimeException("SnapshotEngine failed: " + e.getMessage(), e);
         }
     }
 }
