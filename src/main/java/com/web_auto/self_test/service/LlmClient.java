@@ -4,9 +4,13 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.web_auto.self_test.model.AgentAction;
 import com.web_auto.self_test.model.DomElement;
@@ -78,25 +82,34 @@ public class LlmClient {
             }
 
             // Updated JSON template payload to dynamically accept the injected model string configuration name
-            String requestBody = """
-                {
-                  "model": "%s",
-                  "response_format": { "type": "json_object" },
-                  "messages": [
-                    { "role": "user", "content": "%s" }
-                  ]
-                }
-                """.formatted(llmModel, escapeJson(promptText));
-
+            
+            Map<String,Object> message = new HashMap<>();
+            message.put("role","user");
+            message.put("content", promptText);
+            
+            Map<String,Object> requestBodyMap = new HashMap<>();
+            requestBodyMap.put("model", llmModel);
+            requestBodyMap.put("response_format", Map.of("type", "json_object"));
+            requestBodyMap.put("messages", List.of(message));
+            
+            String requestBody = mapper.writeValueAsString(requestBodyMap); 
+//			TO CONVERT THE ABOVE JSON INTO INTERNET READABLE 
+//          Networks (HTTP) don't understand Java objects or Java HashMaps. 
+//          They can only transport bytes and text (strings) over the wire.
+            
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(apiUrl))
+            		.uri(URI.create(apiUrl))
                     .header("Content-Type", "application/json")
+                    //Tells the receiving server: "Hey, the data I am sending you is formatted as JSON text."
                     .header("Authorization", "Bearer " + apiKey)
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                     .build();
 
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
+            System.out.println("RESPONSE STATUS: " + response.statusCode());
+            System.out.println("RESPONSE BODY: " + response.body());
+            
             if (response.statusCode() != 200) {
                 throw new RuntimeException("LLM API Call failed with status code: " + response.statusCode());
             }
@@ -108,6 +121,7 @@ public class LlmClient {
 //          Takes that clean, isolated string and maps its internal keys (action, uid, value)
 
         } catch (Exception e) {
+        	e.printStackTrace();
             throw new RuntimeException("Failed to get action from LLM Client", e);
         }
     }
