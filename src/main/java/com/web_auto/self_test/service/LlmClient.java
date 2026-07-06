@@ -241,26 +241,32 @@ public class LlmClient {
             2. Break the goal into ordered, atomic browser steps.
 
             CRITICAL URL RULES:
-            - If the goal mentions a specific product or site by name (e.g. "tlauncher",
-              "spring initializr", "riot games"), use THAT site's official URL directly.
-            - Do NOT go to a related site (e.g. goal says "tlauncher" → use tlauncher.org,
-              NOT minecraft.net or any other site).
-            - If you are unsure of the exact URL, use a search engine:
-              {"url": "https://www.google.com", "plan": ["Fill search with 'tlauncher official download site'", ...]}
+            - If the goal names a specific site (e.g. "youtube", "indigo", "tlauncher"),
+              use THAT site's URL directly. Do NOT go to a related site.
+            - If unsure, fall back to Google:
+              {"url":"https://www.google.com","plan":["Fill search with '...'","Click result",...]}
 
-            STEP RULES:
-            - Each step = one real browser action (fill a field, click a button, download)
-            - Steps must be doable by clicking or typing — no fake steps like "fill a URL"
-            - Max 6 steps
-            - Last step should be "Click the download/generate/submit button" or "complete"
+            STEP ORDERING RULES — very important:
+            - Steps MUST be in the correct sequence. You cannot press Enter before filling.
+            - ALWAYS fill/type before pressing Enter or clicking Search.
+            - For search goals: step 1 = fill the search box, step 2 = press Enter or click search button.
+            - For form goals: fill ALL fields before clicking submit.
+            - Each step = exactly ONE browser action.
+            - Max 6 steps. No fake steps.
+            - Do NOT include "complete" as a plan step — the agent handles that automatically.
+
+            EXAMPLES OF CORRECT ORDERING:
+            Goal "search X on YouTube":
+              ["Fill the search bar with 'X'", "Press Enter", "Click the first relevant video"]
+
+            Goal "book flight from A to B":
+              ["Fill the From field with 'A'", "Fill the To field with 'B'",
+               "Select the date", "Click Search Flights"]
 
             Return ONLY valid JSON, no markdown:
             {
-              "url": "https://tlauncher.org",
-              "plan": [
-                "Click the Download button on the homepage",
-                "Click the main installer download link"
-              ]
+              "url": "https://...",
+              "plan": ["step 1", "step 2", "step 3"]
             }
             """.formatted(goal);
     }
@@ -272,30 +278,36 @@ public class LlmClient {
             You are a web automation executor.
 
             OVERALL GOAL: "%s"
-            CURRENT STEP TO EXECUTE: "%s"
+            CURRENT STEP: "%s"
 
             BROWSER STATE:
             - URL: %s
-            - What happened so far: %s
+            - History: %s
 
-            AVAILABLE ELEMENTS (use these exact ids):
+            ELEMENTS:
             %s
 
-            HOW TO DECIDE:
-            - Look at CURRENT STEP — execute exactly that one step
-            - If current step says "fill search" → find an input and fill it
-            - If current step says "click result" → find and click the best matching link
-            - If current step says "download" → find the download button/link
-            - If the current step is already done (check history) → return complete
+            HOW TO ACT:
+            - Read CURRENT STEP carefully and do exactly that one action.
+            - "Fill X with Y" → action=fill, find the input for X, value=Y
+            - "Press Enter" → action=press, value=Enter (uid can be blank)
+            - "Click X" → action=click, find the element labeled X
+            - "Select date" → action=click on the date element showing that date
+            - If fill fails on a field (e.g. custom dropdown), try click on it first
 
-            RULES:
-            1. ONE action: click | fill | press | navigate | complete
-            2. Put the element "id" (like "E3") in the "uid" field — COPY EXACTLY
-            3. NEVER repeat an action already in history
-            4. complete → current step is fully done
+            CRITICAL RULES:
+            1. ONE action only: click | fill | press | navigate | complete
+            2. Use exact "id" from elements list (e.g. "E3") in the "uid" field
+            3. complete → ONLY when the OVERALL GOAL is fully achieved AND visible
+               (e.g. video is playing, file downloaded, results showing)
+               Do NOT return complete just because the current step is done
+               if there are more steps remaining in the plan.
+            4. NEVER repeat an action already in History
+            5. If you need to type into a custom dropdown (not a real input),
+               use action=click first to open it, then fill on the next step
 
             Return ONLY valid JSON, no markdown:
-            {"action":"click","uid":"E5","value":""}
+            {"action":"fill","uid":"E2","value":"Delhi"}
             """.formatted(goal, currentStep, currentUrl, historyStr, elemJson);
     }
 

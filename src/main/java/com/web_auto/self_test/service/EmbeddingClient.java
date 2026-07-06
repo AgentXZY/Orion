@@ -23,7 +23,7 @@ public class EmbeddingClient {
     @Value("${API_KEY}")
     private String apiKey;
 
-    @Value("${EMBEDDING_MODEL:openai/text-embedding-3-small}")
+    @Value("${EMBEDDING_MODEL}")
     private String embeddingModel;
 
     public List<Integer> rankBySimilarity(String query, List<String> texts, int topK) {

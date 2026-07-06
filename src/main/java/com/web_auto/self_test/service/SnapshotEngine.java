@@ -106,7 +106,7 @@ public class SnapshotEngine {
                             .filter(n => n.nodeType === 3)
                             .map(n => n.textContent.trim())
                             .join(' ');
-                        if (!text && directText.length === 0 && el.children.length > 0) return false;
+                        if (!text && directText.length === 0 && el.children.length > 0) return false;      
 
                         return true;
                     }

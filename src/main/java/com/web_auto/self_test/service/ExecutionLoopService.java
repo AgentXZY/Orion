@@ -121,7 +121,8 @@ public class ExecutionLoopService {
                 }
             }
 
-            context.close();
+            try { context.close(); } catch (Exception ignored) {}
+            System.out.println("✅ Browser session ended.");
 
         } catch (Exception e) {
             System.err.println("❌ Loop failed: " + e.getMessage());
@@ -148,10 +149,32 @@ public class ExecutionLoopService {
             case "fill" -> {
                 Locator locator = getLocator(page, action.getUid());
                 locator.scrollIntoViewIfNeeded();
-                typeHumanLike(locator, action.getValue());
-                // Auto-press Enter only for search inputs
-                if (isSearchInput(action.getUid(), elements)) {
-                    page.waitForTimeout(200);
+                // Try standard fill first
+                boolean filled = false;
+                try {
+                    typeHumanLike(locator, action.getValue());
+                    filled = true;
+                } catch (Exception e) {
+                    System.out.println("⚠️  fill failed, trying click+type for custom dropdown...");
+                }
+                // Fallback for styled divs / custom dropdowns (IndiGo, Booking.com etc.)
+                // Click to activate, then type character by character
+                if (!filled) {
+                    try {
+                        locator.click();
+                        page.waitForTimeout(300);
+                        page.keyboard().type(action.getValue(),
+                            new com.microsoft.playwright.Keyboard.TypeOptions().setDelay(80));
+                        filled = true;
+                    } catch (Exception e2) {
+                        System.out.println("⚠️  click+type also failed: "
+                            + e2.getMessage().split("\n")[0]);
+                        throw e2;
+                    }
+                }
+                // Auto-press Enter only for real search inputs
+                if (filled && isSearchInput(action.getUid(), elements)) {
+                    page.waitForTimeout(300);
                     locator.press("Enter");
                     System.out.println("↵  Enter pressed (search input)");
                 }
