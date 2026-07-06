@@ -19,162 +19,255 @@ import com.web_auto.self_test.model.DomElement;
 @Service
 public class ExecutionLoopService {
 
-	private final SnapshotEngine snapshotEngine;
-	private final LocatorResolver locatorResolver;
-	private final LlmClient llmClient;
+    private final SnapshotEngine snapshotEngine;
+    private final LocatorResolver locatorResolver;
+    private final LlmClient llmClient;
 
-	@Value("${aether.agent.max-steps}")
-	private int maxSteps;
+    @Value("${aether.agent.max-steps:25}")
+    private int maxSteps;
 
-	@Value("${aether.agent.headless}")
-	private boolean headless;
+    @Value("${aether.agent.headless:false}")
+    private boolean headless;
 
-	public ExecutionLoopService(SnapshotEngine snapshotEngine, LocatorResolver locatorResolver, LlmClient llmClient) {
-		super();
-		this.snapshotEngine = snapshotEngine;
-		this.locatorResolver = locatorResolver;
-		this.llmClient = llmClient;
-	}
+    public ExecutionLoopService(SnapshotEngine snapshotEngine,
+                                LocatorResolver locatorResolver,
+                                LlmClient llmClient) {
+        this.snapshotEngine  = snapshotEngine;
+        this.locatorResolver = locatorResolver;
+        this.llmClient       = llmClient;
+    }
 
-	public void runAutomation(String goal) {
-		System.out.println("🚀 Starting automation loop for goal: " + goal);
-		List<String> executionHistory = new ArrayList<>();
+    public void runAutomation(String goal) {
+        System.out.println("🚀 Starting automation for goal: " + goal);
 
-		try (Playwright playwright = Playwright.create()) {
-			// ── STEALTH DEFENSE: Launching Edge with automation overrides ──
-			BrowserContext context = playwright.chromium().launchPersistentContext(
-					Paths.get(System.getProperty("user.home"), ".aether-browser-profile"),
-					new BrowserType.LaunchPersistentContextOptions().setHeadless(headless).setChannel("msedge")
-							.setArgs(List.of("--disable-blink-features=AutomationControlled", "--disable-infobars",
-									"--no-default-browser-check")));
+        // Reset planner state so each run starts fresh
+        llmClient.resetPlan();
 
-			Page page = context.newPage();
-			// Apply JS fingerprints masking before navigating anywhere
-			applyStealthScripts(page);
+        List<String> executionHistory = new ArrayList<>();
 
-			for (int step = 1; step <= maxSteps; step++) {
-				String currentUrl = page.url();
-				System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
+        try (Playwright playwright = Playwright.create()) {
 
-				// 1. Snapshot layout extraction
-				List<DomElement> elements = snapshotEngine.captureInteractiveElements(page,goal);
+            BrowserContext context = playwright.chromium().launchPersistentContext(
+                Paths.get(System.getProperty("user.home"), ".aether-browser-profile"),
+                new BrowserType.LaunchPersistentContextOptions()
+                    .setHeadless(headless)
+                    .setChannel("msedge")
+                    .setArgs(List.of(
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-infobars",
+                        "--no-default-browser-check"
+                    ))
+            );
 
-				// 2. Query LLM Client with current history context
-				AgentAction nextAction = llmClient.getNextAction(goal, currentUrl, elements, executionHistory);
+            Page page = context.newPage();
+            applyStealthScripts(page);
 
-				String actionType = nextAction.getAction() == null ? "" : nextAction.getAction().toLowerCase();
-				System.out.println(
-						"🤖 LLM Choice: [" + actionType.toUpperCase() + "] | Target UID: " + nextAction.getUid());
+            // Download handler — saves to ~/Downloads automatically
+            page.onDownload(download -> {
+                try {
+                    var dest = Paths.get(System.getProperty("user.home"),
+                        "Downloads", download.suggestedFilename());
+                    download.saveAs(dest);
+                    System.out.println("📥 Downloaded: " + dest.toAbsolutePath());
+                } catch (Exception e) {
+                    System.out.println("⚠️  Download save failed: " + e.getMessage());
+                }
+            });
 
-				// 3. INTEL_EXIT: Early termination gate handled by LLM evaluation
-				if ("complete".equals(actionType)) {
-					System.out.println("🎯 SMART EXIT: The AI verified that the task was successfully completed in "
-							+ step + " steps!");
-					break;
-				}
+            for (int step = 1; step <= maxSteps; step++) {
 
-				// 4. Action execution router engine
-				try {
-					executeAction(page, nextAction, actionType);
+                String currentUrl = page.url();
+                System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
+                System.out.println("📋 " + llmClient.getCurrentPlanStep());
 
-					// Log current tracking history step to keep LLM aware of previous actions
-					executionHistory.add(actionType + " (UID: " + nextAction.getUid() + ")");
+                List<DomElement> elements = snapshotEngine.captureInteractiveElements(page, goal);
 
-					// Variable dynamic network cooling delay
-					page.waitForTimeout(ThreadLocalRandom.current().nextInt(1000, 1800));
+                AgentAction action = llmClient.getNextAction(
+                    goal, currentUrl, elements, executionHistory);
 
-				} catch (Exception e) {
-				    String failReason = e.getMessage();
-				    System.err.println("⚠️ Step execution failed: " + failReason);
-				    executionHistory.add("FAILED: " + actionType + " (" + nextAction.getUid() + ") — " + failReason);
-				}
-			}
+                String act = action.getAction() == null ? "" : action.getAction().toLowerCase();
+                System.out.println("🤖 [" + act.toUpperCase() + "] uid=" + action.getUid()
+                    + " value=" + action.getValue());
 
-			context.close();
-		} catch (Exception e) {
-			System.err.println("❌ Core execution loop failure: " + e.getMessage());
-		}
-	}
+                if ("complete".equals(act)) {
+                    System.out.println("🎯 Task complete in " + step + " steps!");
+                    break;
+                }
 
-	// ── DECIDING THE ACITON ──────────────────────────────────────────────
-	
-	private void executeAction(Page page, AgentAction action, String act) {
-	    switch (act) {
-	    case "navigate" -> {
-	        System.out.println("🌐 Anti-Bot Navigation to: " + action.getValue());
-	        page.navigate(action.getValue());
-	    }
-	    case "click" -> {
-	        Locator locator = validateAndGetLocator(page, action.getUid());
-	        locator.hover();
-	        page.waitForTimeout(ThreadLocalRandom.current().nextInt(100, 300));
-	        locator.click();
-	    }
-	    case "fill" -> {
-	        Locator locator = validateAndGetLocator(page, action.getUid());
-	        typeHumanLike(locator, action.getValue());
-	        locator.press("Enter");
-	    }
-	    case "press" -> {
-	        if (action.getUid() != null && !action.getUid().isBlank()) {
-	            Locator locator = validateAndGetLocator(page, action.getUid());
-	            locator.press(action.getValue());
-	        } else {
-	            page.keyboard().press(action.getValue());
-	        }
-	    }
-	    default -> System.out.println("⚠️ Action rule unrecognized: " + act);
-	    }
-	}
-	
-	// ── NEW VALIDATION METHOD ──────────────────────────────────────────────
+                try {
+                    executeAction(page, action, act, elements);
 
-	private Locator validateAndGetLocator(Page page, String uid) {
-	    if (uid == null || uid.isBlank()) {
-	        throw new IllegalArgumentException("UID is null or blank");
-	    }
-	    
-	    Locator locator = locatorResolver.resolve(page, uid);
-	    
-	    // Check if element exists at all
-	    int count = locator.count();
-	    if (count == 0) {
-	        throw new RuntimeException("Element " + uid + " not found on page (stale or removed)");
-	    }
-	    
-	    // Check if visible and stable (not hidden, not animating)
-	    if (!locator.isVisible()) {
-	        throw new RuntimeException("Element " + uid + " exists but is not visible");
-	    }
-	    
-	    // Check if enabled
-	    if (!locator.isEnabled()) {
-	        throw new RuntimeException("Element " + uid + " exists but is disabled");
-	    }
-	    return locator;
-	}
-	
-	// ── STEALTH HELPER METHODS ──────────────────────────────────────────────
+                    // Log with human-readable label, not raw UUID
+                    String label = resolveLabel(elements, action.getUid());
+                    String historyEntry = act + ": " + (
+                        act.equals("navigate") ? action.getValue() :
+                        act.equals("fill")     ? label + " = '" + action.getValue() + "'" :
+                        act.equals("press")    ? action.getValue() :
+                        label
+                    );
+                    executionHistory.add(historyEntry);
+                    System.out.println("✅ " + historyEntry);
+
+                    // Advance the plan step on success
+                    llmClient.advancePlanStep();
+
+                    page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
+
+                } catch (Exception e) {
+                    String msg = e.getMessage() != null
+                        ? e.getMessage().split("\n")[0] : "unknown error";
+                    System.err.println("⚠️  Action failed: " + msg);
+                    executionHistory.add("FAILED: " + act + " — " + msg);
+                }
+            }
+
+            context.close();
+
+        } catch (Exception e) {
+            System.err.println("❌ Loop failed: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+
+    // ── Action execution ─────────────────────────────────────────────────────
+
+    private void executeAction(Page page, AgentAction action, String act,
+                               List<DomElement> elements) {
+        switch (act) {
+
+            case "navigate" -> {
+                System.out.println("🌐 Navigating to: " + action.getValue());
+                page.navigate(action.getValue());
+            }
+
+            case "click" -> {
+                Locator locator = getLocator(page, action.getUid());
+                safeClick(page, locator, action.getUid());
+            }
+
+            case "fill" -> {
+                Locator locator = getLocator(page, action.getUid());
+                locator.scrollIntoViewIfNeeded();
+                typeHumanLike(locator, action.getValue());
+                // Auto-press Enter only for search inputs
+                if (isSearchInput(action.getUid(), elements)) {
+                    page.waitForTimeout(200);
+                    locator.press("Enter");
+                    System.out.println("↵  Enter pressed (search input)");
+                }
+            }
+
+            case "press" -> {
+                String key = action.getValue() != null ? action.getValue() : "Enter";
+                if (action.getUid() != null && !action.getUid().isBlank()) {
+                    getLocator(page, action.getUid()).press(key);
+                } else {
+                    page.keyboard().press(key);
+                }
+            }
+
+            default -> System.out.println("⚠️  Unknown action: " + act);
+        }
+    }
+
+    // ── Click with 3 fallbacks ───────────────────────────────────────────────
+
+    private void safeClick(Page page, Locator locator, String uid) {
+        // Try 1: scroll → wait → hover → click
+        try {
+            locator.scrollIntoViewIfNeeded();
+            page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 200));
+            locator.hover();
+            page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 250));
+            locator.click();
+            return;
+        } catch (Exception e) {
+            System.out.println("⚠️  Normal click failed: " + e.getMessage().split("\n")[0]);
+        }
+
+        // Try 2: force click (skips viewport/stability checks)
+        try {
+            System.out.println("🔄 Force click...");
+            locator.click(new Locator.ClickOptions().setForce(true));
+            return;
+        } catch (Exception e) {
+            System.out.println("⚠️  Force click failed: " + e.getMessage().split("\n")[0]);
+        }
+
+        // Try 3: JS MouseEvent dispatch (works even for CSS-pinned off-screen elements)
+        try {
+            System.out.println("🔄 JS dispatch click...");
+            page.evaluate("""
+                (selector) => {
+                    const el = document.querySelector(selector);
+                    if (!el) return;
+                    const rect = el.getBoundingClientRect();
+                    const cx = rect.left + rect.width  / 2;
+                    const cy = rect.top  + rect.height / 2;
+                    ['mousedown','mouseup','click'].forEach(type =>
+                        el.dispatchEvent(new MouseEvent(type, {
+                            bubbles: true, cancelable: true, clientX: cx, clientY: cy
+                        }))
+                    );
+                }
+                """, "[data-aether-id='" + uid + "']");
+        } catch (Exception e) {
+            System.out.println("❌ All click methods failed for: " + uid);
+            throw new RuntimeException("Click failed for: " + uid);
+        }
+    }
+
+    // ── Helpers ──────────────────────────────────────────────────────────────
+
+    private Locator getLocator(Page page, String uid) {
+        if (uid == null || uid.isBlank())
+            throw new IllegalArgumentException("UID is blank");
+        return locatorResolver.resolve(page, uid);
+    }
+
+    private boolean isSearchInput(String uid, List<DomElement> elements) {
+        return elements.stream()
+            .filter(e -> uid != null && uid.equals(e.getUid()))
+            .findFirst()
+            .map(e -> {
+                String role = e.getRole()        != null ? e.getRole().toLowerCase()        : "";
+                String type = e.getType()        != null ? e.getType().toLowerCase()        : "";
+                String ph   = e.getPlaceholder() != null ? e.getPlaceholder().toLowerCase() : "";
+                String tag  = e.getTag()         != null ? e.getTag().toLowerCase()         : "";
+                return role.contains("search") || role.contains("combobox") ||
+                       type.equals("search")   || ph.contains("search") ||
+                       (tag.equals("input")    && ph.contains("search"));
+            })
+            .orElse(false);
+    }
+
+    private String resolveLabel(List<DomElement> elements, String uid) {
+        if (uid == null || uid.isBlank()) return "";
+        return elements.stream()
+            .filter(e -> uid.equals(e.getUid()))
+            .findFirst()
+            .map(e -> {
+                if (e.getText()        != null && !e.getText().isBlank())        return e.getText();
+                if (e.getAriaLabel()   != null && !e.getAriaLabel().isBlank())   return e.getAriaLabel();
+                if (e.getPlaceholder() != null && !e.getPlaceholder().isBlank()) return e.getPlaceholder();
+                return uid;
+            })
+            .orElse(uid);
+    }
+
+    private void typeHumanLike(Locator locator, String value) {
+        locator.click();
+        locator.fill("");
+        int delay = ThreadLocalRandom.current().nextInt(40, 110);
+        locator.pressSequentially(value, new Locator.PressSequentiallyOptions().setDelay(delay));
+    }
 
     private void applyStealthScripts(Page page) {
         page.addInitScript("""
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-            Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+            Object.defineProperty(navigator, 'plugins',   { get: () => [1,2,3,4,5] });
+            Object.defineProperty(navigator, 'languages', { get: () => ['en-US','en'] });
             window.chrome = window.chrome || { runtime: {} };
         """);
     }
-    
-    private void typeHumanLike(Locator locator, String value) {
-        locator.click();
-        locator.fill(""); // Flush prior values securely
-        
-        // Simulates natural uneven keyboard cadence speeds
-        int minDelay = 40;
-        int maxDelay = 110;
-        int randomDelay = ThreadLocalRandom.current().nextInt(minDelay, maxDelay + 1);
-        
-        locator.pressSequentially(value, new Locator.PressSequentiallyOptions().setDelay(randomDelay));
-    }
-
 }

@@ -20,9 +20,12 @@ public class SelfTestApplication {
 			// Define your target goal task
 //			String goal = "Open youtube and play kal ho na ho song";
 //			String goal = "Play the best football scores of cr7 on youtube";
+			String goal = "open amazon and search for think and grow rich book and add it to my cart";
 //			String goal = "I am planning to make a springboot project so download the zip file via spring initlizer site after adding the spring web and lombok dependency to it";
-			String goal = "download me the tlauncher minecraft from its official website";
-//			String goal = "open youtube and play jab we met full movie!" WORKED
+//			String goal = "download me the tlauncher minecraft from its official website";
+//			String goal = "open youtube and search and play jab we met full movie on it!"; 
+//			String goal = "Hey am coming home so i want u to just download the valorant installer exe file from its offical site i wanna playit after i reach";
+//			String goal = "book me a flight from delhi to pune in indigo on 7th august";
 			
 			try {
 				executionLoopService.runAutomation(goal);
