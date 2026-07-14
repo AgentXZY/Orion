@@ -147,6 +147,9 @@ public class ExecutionLoopService {
                     executionHistory.add(historyEntry);
                     System.out.println("✅ " + historyEntry);
 
+                    // Advance plan — THIS WAS MISSING, causing infinite loop on step 1
+                    llmClient.advancePlanStep();
+
                     // Track repeated clicks on same element
                 if ("click".equals(act) && action.getUid() != null) {
                     if (action.getUid().equals(lastClickedUid)) {
@@ -194,10 +197,29 @@ public class ExecutionLoopService {
             case "fill" -> {
                 Locator locator = getLocator(page, action.getUid());
                 locator.scrollIntoViewIfNeeded();
-                typeHumanLike(locator, action.getValue());
-                // Auto-press Enter only for search inputs
-                if (isSearchInput(action.getUid(), elements)) {
-                    page.waitForTimeout(200);
+                boolean filled = false;
+                try {
+                    typeHumanLike(locator, action.getValue());
+                    filled = true;
+                } catch (Exception e) {
+                    System.out.println("⚠️  fill failed, trying click+type for custom dropdown...");
+                }
+                // Fallback for custom dropdowns (Spring Initializr selects, IndiGo, etc.)
+                if (!filled) {
+                    try {
+                        locator.click();
+                        page.waitForTimeout(400);
+                        page.keyboard().type(action.getValue(),
+                            new com.microsoft.playwright.Keyboard.TypeOptions().setDelay(80));
+                        filled = true;
+                    } catch (Exception e2) {
+                        System.out.println("⚠️  click+type also failed: "
+                            + e2.getMessage().split("\n")[0]);
+                        throw e2;
+                    }
+                }
+                if (filled && isSearchInput(action.getUid(), elements)) {
+                    page.waitForTimeout(300);
                     locator.press("Enter");
                     System.out.println("↵  Enter pressed (search input)");
                 }
