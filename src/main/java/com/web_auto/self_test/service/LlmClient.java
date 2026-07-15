@@ -68,14 +68,8 @@ public class LlmClient {
             shortIdToUid.clear();
             List<Map<String, Object>> compactElements = new ArrayList<>();
 
-            // Rank: after a fill action, promote links/buttons over inputs
-            boolean alreadyFilled = executionHistory.stream()
-                .anyMatch(h -> h.startsWith("fill:"));
-
+            // Keep elements ranked by semantic embedding similarity
             List<DomElement> sorted = new ArrayList<>(elements);
-            sorted.sort((a, b) ->
-                Integer.compare(tagScore(b.getTag(), alreadyFilled),
-                                tagScore(a.getTag(), alreadyFilled)));
 
             // Cap at 25 — small models lose focus above this
             List<DomElement> capped = sorted.size() > 25
@@ -252,8 +246,18 @@ public class LlmClient {
             - For search goals: step 1 = fill the search box, step 2 = press Enter or click search button.
             - For form goals: fill ALL fields before clicking submit.
             - Each step = exactly ONE browser action.
-            - Max 6 steps. No fake steps.
+            - Max 15 steps. No fake steps.
             - Do NOT include "complete" as a plan step — the agent handles that automatically.
+
+            MULTIPLE DEPENDENCIES / MULTI-STEP INTERACTIONS:
+            - For compound tasks like searching and adding multiple items/dependencies in a modal/search list, you MUST break them down into separate, atomic steps. Do NOT group them into a single step.
+            - Example: To add "Spring Web" and "Lombok" dependencies:
+              ["Click the Add Dependencies button",
+               "Fill the dependency search input with 'Spring Web'",
+               "Click the 'Spring Web' search result option to add it",
+               "Fill the dependency search input with 'Lombok'",
+               "Click the 'Lombok' search result option to add it",
+               "Press Escape key to close the search dialog"]
 
             EXAMPLES OF CORRECT ORDERING:
             Goal "search X on YouTube":
@@ -344,16 +348,7 @@ public class LlmClient {
         return false;
     }
 
-    private int tagScore(String tag, boolean alreadyFilled) {
-        if (tag == null) return 0;
-        return switch (tag.toLowerCase()) {
-            case "input", "textarea" -> alreadyFilled ? 20 : 100;
-            case "button"            -> alreadyFilled ? 90 : 80;
-            case "a"                 -> alreadyFilled ? 85 : 50;
-            case "select"            -> 60;
-            default                  -> 10;
-        };
-    }
+
 
     private String bestLabel(DomElement e) {
         if (e.getText()        != null && !e.getText().isBlank())        return e.getText();

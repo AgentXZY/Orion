@@ -47,6 +47,7 @@ public class EmbeddingClient {
 
         } catch (Exception e) {
             System.err.println("Embedding ranking failed, falling back to original order: " + e.getMessage());
+            e.printStackTrace();
             List<Integer> fallback = new ArrayList<>();
             for (int i = 0; i < Math.min(topK, texts.size()); i++) fallback.add(i);
             return fallback;
@@ -63,20 +64,46 @@ public class EmbeddingClient {
         body.put("input", texts);
 
         String jsonBody = mapper.writeValueAsString(body);
-
         String embedUrl = apiUrl.replace("/chat/completions", "/embeddings");
 
-        HttpRequest request = HttpRequest.newBuilder()
-            .uri(URI.create(embedUrl))
-            .header("Content-Type", "application/json")
-            .header("Authorization", "Bearer " + apiKey)
-            .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
-            .build();
+        int maxRetries = 3;
+        int delayMs = 1000;
+        HttpResponse<String> response = null;
+        Exception lastException = null;
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(embedUrl))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + apiKey)
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
+                    .build();
 
-        if (response.statusCode() != 200) {
-            throw new RuntimeException("Embedding API failed: " + response.statusCode() + " body: " + response.body());
+                response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+                if (response.statusCode() == 200) {
+                    break;
+                } else {
+                    System.err.println("⚠️ Embedding API attempt " + attempt + " returned status " + response.statusCode() + ": " + response.body());
+                    if (attempt < maxRetries) {
+                        Thread.sleep(delayMs * attempt);
+                    }
+                }
+            } catch (Exception e) {
+                System.err.println("⚠️ Embedding API attempt " + attempt + " failed: " + e.getMessage());
+                lastException = e;
+                if (attempt < maxRetries) {
+                    Thread.sleep(delayMs * attempt);
+                }
+            }
+        }
+
+        if (response == null || response.statusCode() != 200) {
+            if (lastException != null) {
+                throw lastException;
+            }
+            throw new RuntimeException("Embedding API failed after " + maxRetries + " attempts: " + (response != null ? response.statusCode() + " body: " + response.body() : "unknown error"));
         }
 
         var root = mapper.readTree(response.body());
