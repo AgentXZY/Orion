@@ -31,7 +31,8 @@ public class ExecutionLoopService {
 
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
-                                LlmClient llmClient) {
+                                LlmClient llmClient
+) {
         this.snapshotEngine  = snapshotEngine;
         this.locatorResolver = locatorResolver;
         this.llmClient       = llmClient;
@@ -63,27 +64,69 @@ public class ExecutionLoopService {
             applyStealthScripts(page);
 
             // Download handler — saves to ~/Downloads automatically
+                        final boolean[] downloadComplete = {false};
+
             page.onDownload(download -> {
                 try {
                     var dest = Paths.get(System.getProperty("user.home"),
                         "Downloads", download.suggestedFilename());
                     download.saveAs(dest);
                     System.out.println("📥 Downloaded: " + dest.toAbsolutePath());
+                    downloadComplete[0] = true;
                 } catch (Exception e) {
                     System.out.println("⚠️  Download save failed: " + e.getMessage());
                 }
             });
 
+            // Stuck detection state
+            String lastUrl        = "";
+            int    sameUrlCount   = 0;
+            String lastClickedUid = "";
+            int    sameClickCount = 0;
+
             for (int step = 1; step <= maxSteps; step++) {
+
+                // Stop immediately if a file was downloaded
+                if (downloadComplete[0]) {
+                    System.out.println("🎯 Download complete — stopping after " + (step-1) + " steps.");
+                    break;
+                }
 
                 String currentUrl = page.url();
                 System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
                 System.out.println("📋 " + llmClient.getCurrentPlanStep());
 
-                List<DomElement> elements = snapshotEngine.captureInteractiveElements(page, goal);
+                // ── Stuck detection ───────────────────────────────────────────
+                if (currentUrl.equals(lastUrl)) {
+                    sameUrlCount++;
+                } else {
+                    sameUrlCount   = 0;
+                    sameClickCount = 0;
+                    lastClickedUid = "";
+                }
+                lastUrl = currentUrl;
 
-                AgentAction action = llmClient.getNextAction(
-                    goal, currentUrl, elements, executionHistory);
+                // Only detect stuck on repeated identical clicks (not URL-based)
+                // URL never changes on SPAs like start.spring.io so don't use sameUrlCount
+                boolean isStuck = sameClickCount >= 3;
+                if (isStuck) {
+                    System.out.println("⚠️  Same element clicked 3x — advancing plan step.");
+                    sameClickCount = 0;
+                    lastClickedUid = "";
+                    llmClient.advancePlanStep();
+                }
+
+                List<DomElement> elements;
+                try {
+                    elements = snapshotEngine.captureInteractiveElements(page, goal);
+                } catch (Exception snapEx) {
+                    if (downloadComplete[0]) { System.out.println("🎯 Download done — stopping."); break; }
+                    System.out.println("⚠️  Snapshot failed, retrying...");
+                    page.waitForTimeout(1500);
+                    continue;
+                }
+
+                AgentAction action = llmClient.getNextAction(goal, currentUrl, elements, executionHistory);
 
                 String act = action.getAction() == null ? "" : action.getAction().toLowerCase();
                 System.out.println("🤖 [" + act.toUpperCase() + "] uid=" + action.getUid()
@@ -108,8 +151,17 @@ public class ExecutionLoopService {
                     executionHistory.add(historyEntry);
                     System.out.println("✅ " + historyEntry);
 
-                    // Advance the plan step on success
-                    llmClient.advancePlanStep();
+                    llmClient.advancePlanStep(); // move to next plan step
+
+                    // Track repeated clicks on same element
+                if ("click".equals(act) && action.getUid() != null) {
+                    if (action.getUid().equals(lastClickedUid)) {
+                        sameClickCount++;
+                    } else {
+                        sameClickCount = 0;
+                        lastClickedUid = action.getUid();
+                    }
+                }
 
                     page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
 
@@ -121,8 +173,7 @@ public class ExecutionLoopService {
                 }
             }
 
-            try { context.close(); } catch (Exception ignored) {}
-            System.out.println("✅ Browser session ended.");
+            context.close();
 
         } catch (Exception e) {
             System.err.println("❌ Loop failed: " + e.getMessage());
@@ -149,32 +200,21 @@ public class ExecutionLoopService {
             case "fill" -> {
                 Locator locator = getLocator(page, action.getUid());
                 locator.scrollIntoViewIfNeeded();
-                // Try standard fill first
-                boolean filled = false;
+                // Click to focus, clear existing text, then type fresh
+                // This fixes the search box retaining "Spring Web" when filling "Lombok"
+                // React controlled inputs need selectAll then type — fill("") alone doesn't work
                 try {
-                    typeHumanLike(locator, action.getValue());
-                    filled = true;
-                } catch (Exception e) {
-                    System.out.println("⚠️  fill failed, trying click+type for custom dropdown...");
-                }
-                // Fallback for styled divs / custom dropdowns (IndiGo, Booking.com etc.)
-                // Click to activate, then type character by character
-                if (!filled) {
-                    try {
-                        locator.click();
-                        page.waitForTimeout(300);
-                        page.keyboard().type(action.getValue(),
-                            new com.microsoft.playwright.Keyboard.TypeOptions().setDelay(80));
-                        filled = true;
-                    } catch (Exception e2) {
-                        System.out.println("⚠️  click+type also failed: "
-                            + e2.getMessage().split("\n")[0]);
-                        throw e2;
-                    }
-                }
-                // Auto-press Enter only for real search inputs
-                if (filled && isSearchInput(action.getUid(), elements)) {
-                    page.waitForTimeout(300);
+                    locator.click();
+                    page.waitForTimeout(200);
+                    locator.press("Control+a"); // select all existing text
+                    page.waitForTimeout(100);
+                    locator.press("Delete");     // delete selection
+                    page.waitForTimeout(100);
+                } catch (Exception ignored) {}
+                typeHumanLike(locator, action.getValue());
+                // Auto-press Enter only for search inputs
+                if (isSearchInput(action.getUid(), elements)) {
+                    page.waitForTimeout(200);
                     locator.press("Enter");
                     System.out.println("↵  Enter pressed (search input)");
                 }
@@ -284,6 +324,7 @@ public class ExecutionLoopService {
         int delay = ThreadLocalRandom.current().nextInt(40, 110);
         locator.pressSequentially(value, new Locator.PressSequentiallyOptions().setDelay(delay));
     }
+
 
     private void applyStealthScripts(Page page) {
         page.addInitScript("""

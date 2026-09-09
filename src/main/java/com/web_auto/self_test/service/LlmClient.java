@@ -42,7 +42,10 @@ public class LlmClient {
     private String apiKey;
 
     @Value("${LLM_MODEL}")
-    private String llmModel;
+    private String llmModel;         // executor — cheap, runs every step
+
+    @Value("${PLANNER_MODEL}")
+    private String plannerModel;     // planner — smart, runs once per task
 
     // Short-ID → real UUID for current snapshot. Rebuilt every call.
     private final Map<String, String> shortIdToUid = new HashMap<>();
@@ -120,7 +123,9 @@ public class LlmClient {
                     goal, currentUrl, currentStep, historyStr, elemJson);
             }
 
-            String raw = callLlm(promptText);
+            String modelToUse = isBootstrap ? plannerModel : llmModel;
+            if (isBootstrap) System.out.println("🧠 Planner model: " + plannerModel);
+            String raw = callLlm(promptText, modelToUse);
 
             // Bootstrap: parse as planner response (has url + plan)
             if (isBootstrap) {
@@ -190,13 +195,13 @@ public class LlmClient {
 
     // ── HTTP ────────────────────────────────────────────────────────────────────
 
-    private String callLlm(String prompt) throws Exception {
+    private String callLlm(String prompt, String model) throws Exception {
         Map<String, Object> message = new HashMap<>();
         message.put("role", "user");
         message.put("content", prompt);
 
         Map<String, Object> body = new HashMap<>();
-        body.put("model", llmModel);
+        body.put("model", model);
         body.put("response_format", Map.of("type", "json_object"));
         body.put("messages", List.of(message));
 
@@ -224,50 +229,86 @@ public class LlmClient {
         else if (raw.startsWith("```")) raw = raw.substring(3);
         if (raw.endsWith("```")) raw = raw.substring(0, raw.length() - 3);
 
-        System.out.println("🤖 LLM Response: " + raw.trim());
-        return raw.trim();
+        // Guard: take only the first complete JSON object if LLM returns multiple
+        if (raw.startsWith("{")) {
+            int depth = 0, end = -1;
+            for (int i = 0; i < raw.length(); i++) {
+                if (raw.charAt(i) == '{') depth++;
+                else if (raw.charAt(i) == '}') {
+                    depth--;
+                    if (depth == 0) { end = i; break; }
+                }
+            }
+            if (end > 0 && end < raw.length() - 1) {
+                System.out.println("⚠️  Multiple JSON objects detected — using first only");
+                raw = raw.substring(0, end + 1);
+            }
+        }
+
+        System.out.println("🤖 LLM Response: " + raw);
+        return raw;
     }
 
     // ── Prompts ─────────────────────────────────────────────────────────────────
 
     private String buildPlannerPrompt(String goal) {
         return """
-            You are a web automation planner.
+            You are a senior web automation engineer creating a precise browser action plan.
 
             GOAL: "%s"
 
-            Your job:
-            1. Identify the EXACT starting URL for this goal.
-            2. Break the goal into ordered, atomic browser steps.
+            OUTPUT: Return ONLY this JSON, nothing else:
+            {"url": "https://...", "plan": ["step 1", "step 2", ...]}
 
-            CRITICAL URL RULES:
-            - If the goal names a specific site (e.g. "youtube", "indigo", "tlauncher"),
-              use THAT site's URL directly. Do NOT go to a related site.
-            - If unsure, fall back to Google:
-              {"url":"https://www.google.com","plan":["Fill search with '...'","Click result",...]}
+            ════════════════════════════════════════════════════════
+            SPRING INITIALIZR RULES (start.spring.io)
+            ════════════════════════════════════════════════════════
+            Page has these fields: Project (Maven/Gradle), Language (Java/Kotlin/Groovy),
+            Spring Boot version (buttons), Group (text input), Artifact (text input),
+            and a dependencies section.
 
-            STEP ORDERING RULES — very important:
-            - Steps MUST be in the correct sequence. You cannot press Enter before filling.
-            - ALWAYS fill/type before pressing Enter or clicking Search.
-            - For search goals: step 1 = fill the search box, step 2 = press Enter or click search button.
-            - For form goals: fill ALL fields before clicking submit.
-            - Each step = exactly ONE browser action.
-            - Max 6 steps. No fake steps.
-            - Do NOT include "complete" as a plan step — the agent handles that automatically.
+            MANDATORY steps to include if mentioned in goal:
+            - Group name mentioned → "Fill the Group field with 'VALUE'" (clears and types)
+            - Artifact name mentioned → "Fill the Artifact field with 'VALUE'"
+            - Language mentioned → "Click the LANGUAGE button" (e.g. "Click the Kotlin button")
+            - Spring version mentioned → "Click the VERSION button" (e.g. "Click the 4.0.7 button")
+            - Build tool mentioned → "Click the TOOL button" (e.g. "Click the Maven button")
 
-            EXAMPLES OF CORRECT ORDERING:
-            Goal "search X on YouTube":
-              ["Fill the search bar with 'X'", "Press Enter", "Click the first relevant video"]
+            For EACH dependency, generate EXACTLY these 3 steps:
+              "Click the ADD DEPENDENCIES button"
+              "Fill the dependency search box with 'NAME'" — this clears and types NAME
+              "Click the NAME result in the search results"
+            NEVER combine two dependencies into one step.
+            NEVER skip the fill-search step.
 
-            Goal "book flight from A to B":
-              ["Fill the From field with 'A'", "Fill the To field with 'B'",
-               "Select the date", "Click Search Flights"]
+            Always end with: "Click the GENERATE button"
 
-            Return ONLY valid JSON, no markdown:
+            CORRECT example for goal with group=vinam.test, Kotlin, Spring Web + Lombok:
             {
-              "url": "https://...",
-              "plan": ["step 1", "step 2", "step 3"]
+              "url": "https://start.spring.io",
+              "plan": [
+                "Fill the Group field with 'vinam.test'",
+                "Click the Kotlin button",
+                "Click the ADD DEPENDENCIES button",
+                "Fill the dependency search box with 'Spring Web'",
+                "Click the Spring Web result in the search results",
+                "Click the ADD DEPENDENCIES button",
+                "Fill the dependency search box with 'Lombok'",
+                "Click the Lombok result in the search results",
+                "Click the GENERATE button"
+              ]
             }
+
+            ════════════════════════════════════════════════════════
+            GENERAL RULES
+            ════════════════════════════════════════════════════════
+            - Each step = exactly ONE browser action
+            - Fill steps come BEFORE pressing Enter or clicking submit
+            - Max 12 steps. No fake steps. No "complete" step.
+            - YouTube/search: fill → press Enter → click result
+            - Forms: fill each field separately → click submit
+
+            Return ONLY valid JSON. No markdown. No explanation.
             """.formatted(goal);
     }
 
