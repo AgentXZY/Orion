@@ -37,6 +37,23 @@ public class ExecutionLoopService {
         this.locatorResolver = locatorResolver;
         this.llmClient       = llmClient;
     }
+    
+    private boolean isFillable(String uid, List<DomElement> elements) {
+        return elements.stream()
+            .filter(e -> uid != null && uid.equals(e.getUid()))
+            .findFirst()
+            .map(e -> {
+                String tag  = e.getTag()  == null ? "" : e.getTag().toLowerCase();
+                String role = e.getRole() == null ? "" : e.getRole().toLowerCase();
+                String type = e.getType() == null ? "" : e.getType().toLowerCase();
+                boolean textInput = tag.equals("input") && !List.of(
+                    "button","submit","checkbox","radio","image","reset").contains(type);
+                return textInput || tag.equals("textarea") || tag.equals("select")
+                    || role.equals("textbox") || role.equals("searchbox")
+                    || role.equals("combobox");
+            })
+            .orElse(false);
+    }
 
     public void runAutomation(String goal) {
         System.out.println("🚀 Starting automation for goal: " + goal);
@@ -138,6 +155,13 @@ public class ExecutionLoopService {
                 }
 
                 try {
+                	if ("fill".equals(act) && !isFillable(action.getUid(), elements)) {
+                	    String msg = "REJECTED: '" + resolveLabel(elements, action.getUid())
+                	        + "' is not a text field; pick the input or click it first";
+                	    System.out.println("🚫 " + msg);
+                	    executionHistory.add(msg);
+                	    continue;
+                	}
                     executeAction(page, action, act, elements);
 
                     // Log with human-readable label, not raw UUID
@@ -151,7 +175,10 @@ public class ExecutionLoopService {
                     executionHistory.add(historyEntry);
                     System.out.println("✅ " + historyEntry);
 
-                    llmClient.advancePlanStep(); // move to next plan step
+                 // The first navigate is the bootstrap (URL from the planner), not a plan step
+                    if (!(step == 1 && "navigate".equals(act))) {
+                        llmClient.advancePlanStep();
+                    }
 
                     // Track repeated clicks on same element
                 if ("click".equals(act) && action.getUid() != null) {
@@ -166,8 +193,9 @@ public class ExecutionLoopService {
                     page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
 
                 } catch (Exception e) {
-                    String msg = e.getMessage() != null
-                        ? e.getMessage().split("\n")[0] : "unknown error";
+                	String msg = e.getMessage() == null ? "unknown error"
+                		    : e.getMessage().replaceAll("\\s+", " ");
+                		if (msg.length() > 220) msg = msg.substring(0, 220) + "...";
                     System.err.println("⚠️  Action failed: " + msg);
                     executionHistory.add("FAILED: " + act + " — " + msg);
                 }
