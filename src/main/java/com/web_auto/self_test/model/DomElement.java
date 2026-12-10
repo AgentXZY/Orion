@@ -16,6 +16,15 @@ public class DomElement {
 
     public DomElement() {}
 
+    private boolean inPopup;   // inside an open dialog / dropdown / autocomplete list
+    private boolean offscreen; // on the page but outside the viewport (needs scroll)
+
+    public boolean isInPopup() { return inPopup; }
+    public void setInPopup(boolean inPopup) { this.inPopup = inPopup; }
+
+    public boolean isOffscreen() { return offscreen; }
+    public void setOffscreen(boolean offscreen) { this.offscreen = offscreen; }
+
     public boolean isSelected() { return selected; }
     public void setSelected(boolean selected) { this.selected = selected; }
 

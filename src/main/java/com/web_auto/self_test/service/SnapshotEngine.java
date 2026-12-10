@@ -34,7 +34,8 @@ public class SnapshotEngine {
         this.embeddingClient = embeddingClient;
     }
 
-    public List<DomElement> captureInteractiveElements(Page page, String goal) {
+    /** @param query text to rank elements against: the goal plus the current plan step */
+    public List<DomElement> captureInteractiveElements(Page page, String query) {
         try {
             String json = (String) page.evaluate("""
                 (() => {
@@ -60,16 +61,36 @@ public class SnapshotEngine {
                                style.opacity    !== '0';
                     }
 
-                    function isInOrNearViewport(el) {
+                    // Exclude CSS-pinned hidden elements (y=-9999, far-left skip links,
+                    // horizontal carousel overflow). Content below/above the fold is kept:
+                    // it is reachable by scrolling and is flagged "offscreen".
+                    function isOnPage(el) {
+                        const rect   = el.getBoundingClientRect();
+                        const docTop = rect.top + window.scrollY;
+                        const docLeft = rect.left + window.scrollX;
+                        return docTop > -100 && docLeft > -100 &&
+                               rect.left < window.innerWidth + 300;
+                    }
+
+                    function isInViewport(el) {
                         const rect = el.getBoundingClientRect();
-                        const vpW  = window.innerWidth;
-                        const vpH  = window.innerHeight;
-                        // Allow 300px margin so elements just off-edge are included,
-                        // but exclude CSS-pinned off-screen elements (y=-9999 etc.)
-                        return rect.bottom > -300 &&
-                               rect.right  > -300 &&
-                               rect.top    < vpH + 300 &&
-                               rect.left   < vpW + 300;
+                        return rect.bottom > 0 && rect.top < window.innerHeight &&
+                               rect.right > 0 && rect.left < window.innerWidth;
+                    }
+
+                    // Open dialog / dropdown / autocomplete list the element belongs to
+                    const POPUP_SELECTOR = [
+                        '[role="dialog"]', '[role="alertdialog"]', 'dialog[open]', '[aria-modal="true"]',
+                        '[role="listbox"]', '[role="menu"]',
+                        '[class*="dialog"]', '[class*="modal"]', '[class*="popover"]', '[class*="popup"]',
+                        '[class*="dropdown"]', '[class*="autocomplete"]', '[class*="suggest"]'
+                    ].join(',');
+                    function inPopup(el) {
+                        try {
+                            const c = el.closest(POPUP_SELECTOR);
+                            // body/html classes like "modal-open" must not mark the whole page
+                            return !!c && c !== document.body && c !== document.documentElement;
+                        } catch (e) { return false; }
                     }
 
                     // Text of the <label> / aria-labelledby tied to a form control ("Group", "Artifact")
@@ -117,7 +138,7 @@ public class SnapshotEngine {
                         if (['body','html','main','article','section',
                              'header','footer','nav','aside'].includes(tag)) return false;
                         if (!isVisible(el))           return false;
-                        if (!isInOrNearViewport(el))  return false;  // KEY FIX
+                        if (!isOnPage(el))            return false;  // KEY FIX
 
                         if (el.dataset.aetherId && seenUids.has(el.dataset.aetherId)) return false;
 
@@ -173,6 +194,8 @@ public class SnapshotEngine {
                             value:       truncate(safeTrim(el.value), 40),
                             enabled:     !el.disabled && !el.getAttribute('disabled'),
                             selected:    isSelected(el),
+                            inPopup:     inPopup(el),
+                            offscreen:   !isInViewport(el),
                             href:        href
                         });
 
@@ -190,7 +213,14 @@ public class SnapshotEngine {
                             '[tabindex]:not([tabindex="-1"])',
                             '[contenteditable="true"]',
                             '[onclick]', '[data-action]',
-                            'summary', 'div[role]', 'span[role]'
+                            'summary', 'div[role]', 'span[role]',
+                            // Rows of open dialogs / dropdowns / autocomplete lists. These are
+                            // often plain <li>/<div> with no role, tabindex or onclick.
+                            '[role="listbox"] li', '[role="dialog"] li', 'dialog li',
+                            '[aria-modal="true"] li', '[class*="dialog"] li', '[class*="modal"] li',
+                            '[class*="dropdown"] li', '[class*="autocomplete"] li', '[class*="suggest"] li',
+                            '[class*="autocomplete"] [class*="item"]', '[class*="suggest"] [class*="item"]',
+                            '[role="treeitem"]', '[role="gridcell"]'
                         ].join(',');
 
                         root.querySelectorAll(selectors).forEach(el => {
@@ -208,7 +238,10 @@ public class SnapshotEngine {
                         } catch (e) {}
                     });
 
-                    return JSON.stringify({ elements: allElements });
+                    // Popup items first, then visible, then off-screen; cap to bound embedding cost
+                    const rank = e => (e.inPopup ? 0 : 2) + (e.offscreen ? 1 : 0);
+                    allElements.sort((a, b) => rank(a) - rank(b));
+                    return JSON.stringify({ elements: allElements.slice(0, 300) });
                 })()
             """);
 
@@ -218,7 +251,7 @@ public class SnapshotEngine {
                 new TypeReference<List<DomElement>>() {}
             );
 
-            List<DomElement> ranked = rankByRelevance(elements, goal);
+            List<DomElement> ranked = rankByRelevance(elements, query);
             System.out.println("📸 Captured " + elements.size()
                 + " elements, embedding-ranked top " + ranked.size());
             return ranked;
@@ -328,7 +361,30 @@ public class SnapshotEngine {
 
     // ── Embedding ranking ─────────────────────────────────────────────────────
 
-    private List<DomElement> rankByRelevance(List<DomElement> elements, String goal) {
+    private static final int RANKED_LIMIT = 50;
+    private static final int POPUP_LIMIT  = 25;
+
+    /**
+     * Keeps open-popup items (dialog / dropdown / autocomplete rows) first, then
+     * fills up with the embedding-ranked rest. Popup rows are what the user is
+     * looking at; they must not be cut by a goal-similarity ranking.
+     */
+    static List<DomElement> popupFirst(List<DomElement> elements, List<Integer> rankedIdx, int limit) {
+        List<DomElement> result = new ArrayList<>();
+        for (int idx : rankedIdx) {
+            DomElement e = elements.get(idx);
+            if (e.isInPopup() && result.size() < POPUP_LIMIT) result.add(e);
+        }
+        for (int idx : rankedIdx) {
+            if (result.size() >= limit) break;
+            DomElement e = elements.get(idx);
+            if (!result.contains(e)) result.add(e);
+        }
+        return result;
+    }
+
+    /** @param query the goal plus the current plan step, so ranking follows what we're doing now */
+    private List<DomElement> rankByRelevance(List<DomElement> elements, String query) {
         if (elements.isEmpty()) return elements;
 
         List<String> texts = elements.stream()
@@ -343,11 +399,40 @@ public class SnapshotEngine {
             .map(t -> t.isBlank() ? "element" : t)
             .collect(Collectors.toList());
 
-        List<Integer> topIndices = embeddingClient.rankBySimilarity(goal, texts, 50);
+        // Rank everything, then apply popup-first + limit
+        List<Integer> allRanked = embeddingClient.rankBySimilarity(query, texts, texts.size());
+        return popupFirst(elements, allRanked, RANKED_LIMIT);
+    }
 
-        List<DomElement> ranked = new ArrayList<>();
-        for (int idx : topIndices) ranked.add(elements.get(idx));
-        return ranked;
+    /**
+     * Texts of the visible suggestion/option rows currently open (after typing into
+     * an autocomplete field). Empty if none. Never throws.
+     */
+    public List<String> visibleSuggestions(Page page) {
+        try {
+            String json = (String) page.evaluate("""
+                (() => {
+                    const sel = '[role="option"], [role="listbox"] li, [class*="autocomplete"] li, '
+                              + '[class*="suggest"] li, [class*="dropdown"] li, [role="dialog"] li, '
+                              + '[class*="dialog"] li, [class*="modal"] li';
+                    const out = [];
+                    for (const el of document.querySelectorAll(sel)) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        if (r.bottom < 0 || r.top > window.innerHeight) continue;
+                        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (t && !out.includes(t)) out.push(t.substring(0, 60));
+                        if (out.length >= 8) break;
+                    }
+                    return JSON.stringify(out);
+                })()
+            """);
+            List<String> out = new ArrayList<>();
+            mapper.readTree(json).forEach(n -> out.add(n.asText()));
+            return out;
+        } catch (Exception e) {
+            return List.of();
+        }
     }
 
     private String nullToEmpty(String s) {

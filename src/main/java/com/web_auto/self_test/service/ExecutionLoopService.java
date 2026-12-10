@@ -133,6 +133,7 @@ public class ExecutionLoopService {
             String pendingReplanReason = null;   // set by executor "replan"/"blocked"
             String lastClickedUid      = "";
             int    sameClickCount      = 0;
+            String lastActionKey       = "";     // last effective action, for the repeated-fill guard
 
             for (int step = 1; step <= maxSteps; step++) {
 
@@ -174,7 +175,9 @@ public class ExecutionLoopService {
 
                 List<DomElement> elements;
                 try {
-                    elements = snapshotEngine.captureInteractiveElements(page, goal);
+                    // Rank elements against what we are doing now, not just the overall goal
+                    elements = snapshotEngine.captureInteractiveElements(page,
+                        goal + " | " + llmClient.getCurrentPlanStep());
                 } catch (Exception snapEx) {
                     if (downloadComplete[0]) { System.out.println("🎯 Download done — stopping."); break; }
                     System.out.println("⚠️  Snapshot failed, retrying...");
@@ -256,7 +259,7 @@ public class ExecutionLoopService {
                     continue;
                 }
 
-                if (("fill".equals(act) || "click".equals(act))
+                if (List.of("fill", "click", "select").contains(act)
                         && (action.getUid() == null || action.getUid().isBlank())) {
                     String msg = "REJECTED: " + act + " needs an element id from the Available elements list"
                         + " (the id was missing or unknown)";
@@ -277,6 +280,19 @@ public class ExecutionLoopService {
                     continue;
                 }
 
+                // Loop guard: re-typing the same text into the same field never helps
+                if (isRepeatedFill(lastActionKey, act, action.getUid(), action.getValue())) {
+                    String msg = "REJECTED: you already typed '" + action.getValue() + "' into '"
+                        + resolveLabel(elements, action.getUid())
+                        + "'. Typing only filters the list — now click the matching suggestion"
+                        + " (popup elements) or press Enter";
+                    System.out.println("🚫 " + msg);
+                    executionHistory.add("REJECTED repeated fill: " + action.getValue());
+                    lastResult = msg;
+                    consecutiveFailures++;
+                    continue;
+                }
+
                 try {
                     String urlBefore = page.url();
                     snapshotEngine.startChangeTracking(page);
@@ -291,7 +307,9 @@ public class ExecutionLoopService {
                     String historyEntry = act + ": " + (
                         act.equals("navigate") ? action.getValue() :
                         act.equals("fill")     ? label + " = '" + action.getValue() + "'" :
+                        act.equals("select")   ? label + " = '" + action.getValue() + "'" :
                         act.equals("press")    ? action.getValue() :
+                        act.equals("scroll")   ? (label.isBlank() ? action.getValue() : "to " + label) :
                         label
                     );
 
@@ -303,8 +321,18 @@ public class ExecutionLoopService {
                         lastResult = "OK: " + historyEntry
                             + (pageChanged ? " (page changed)" : " (no visible page change)");
                         System.out.println("✅ " + historyEntry);
+                        lastActionKey = actionKey(act, action.getUid(), action.getValue());
+
+                        // After typing: tell the executor what the field's suggestion list shows
+                        if ("fill".equals(act) && !isSearchInput(action.getUid(), elements)) {
+                            List<String> suggestions = snapshotEngine.visibleSuggestions(page);
+                            lastResult += suggestionHint(suggestions);
+                            if (!suggestions.isEmpty())
+                                System.out.println("💡 Suggestions: " + suggestions);
+                        }
                         // Advance only when the executor said this action finishes the step
-                        if (AgentAction.STATUS_FINAL.equals(status)) {
+                        // (scrolling only prepares the real action — it never finishes a step)
+                        if (AgentAction.STATUS_FINAL.equals(status) && !"scroll".equals(act)) {
                             llmClient.advancePlanStep();
                         }
                     } else {
@@ -359,6 +387,23 @@ public class ExecutionLoopService {
         };
     }
 
+    static String actionKey(String act, String uid, String value) {
+        return act + "|" + uid + "|" + (value == null ? "" : value.trim().toLowerCase());
+    }
+
+    /** True if this fill repeats the last effective action exactly (same field, same text). */
+    static boolean isRepeatedFill(String lastActionKey, String act, String uid, String value) {
+        return "fill".equals(act) && actionKey(act, uid, value).equals(lastActionKey);
+    }
+
+    /** Text appended to the last-action result after typing into a non-search field. */
+    static String suggestionHint(List<String> suggestions) {
+        if (suggestions == null || suggestions.isEmpty())
+            return ". No suggestion list appeared.";
+        return ". Suggestions shown: " + String.join(" | ", suggestions)
+            + " → typing did not choose anything yet: click the matching suggestion or press Enter.";
+    }
+
     /** Returns why a replan is needed, or null if execution should continue. */
     static String replanReason(String pendingReason, int consecutiveFailures, int failureThreshold,
                                int sameClickCount, String lastResult) {
@@ -393,8 +438,24 @@ public class ExecutionLoopService {
                 safeClick(page, locator, action.getUid());
             }
 
+            case "select" -> {
+                return selectOption(getLocator(page, action.getUid()), action.getValue());
+            }
+
+            case "scroll" -> {
+                if (action.getUid() != null && !action.getUid().isBlank()) {
+                    getLocator(page, action.getUid()).scrollIntoViewIfNeeded();
+                } else {
+                    boolean up = action.getValue() != null && action.getValue().toLowerCase().contains("up");
+                    page.evaluate("dy => window.scrollBy(0, dy * window.innerHeight * 0.8)", up ? -1 : 1);
+                }
+                page.waitForTimeout(400);
+            }
+
             case "fill" -> {
                 Locator locator = getLocator(page, action.getUid());
+                if (isTag(action.getUid(), elements, "select")) // native dropdown: choose, don't type
+                    return selectOption(locator, action.getValue());
                 locator.scrollIntoViewIfNeeded();
                 // Click to focus, clear existing text, then type fresh
                 // This fixes the search box retaining "Spring Web" when filling "Lombok"
@@ -431,6 +492,24 @@ public class ExecutionLoopService {
             default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
         }
         return "";
+    }
+
+    /** Selects an option of a native &lt;select&gt; by value or visible label; returns "" on success. */
+    private String selectOption(Locator locator, String value) {
+        if (value == null || value.isBlank()) return "select needs the option text in \"value\"";
+        locator.scrollIntoViewIfNeeded();
+        List<String> chosen;
+        try {
+            chosen = locator.selectOption(value);                       // matches value or label
+        } catch (Exception e) {
+            chosen = locator.selectOption(new com.microsoft.playwright.options.SelectOption().setLabel(value));
+        }
+        return chosen.isEmpty() ? "no option matching '" + value + "'" : "";
+    }
+
+    private boolean isTag(String uid, List<DomElement> elements, String tag) {
+        return elements.stream()
+            .anyMatch(e -> uid != null && uid.equals(e.getUid()) && tag.equalsIgnoreCase(e.getTag()));
     }
 
     /** Reads the field back; returns "" if it contains the expected text. */

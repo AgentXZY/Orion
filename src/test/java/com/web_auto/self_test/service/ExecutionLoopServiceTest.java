@@ -45,4 +45,23 @@ class ExecutionLoopServiceTest {
 		assertNotNull(ExecutionLoopService.replanReason(null, 0, 3, 2, "OK"));
 		assertTrue(ExecutionLoopService.replanReason("Executor blocked", 0, 3, 0, "OK").contains("blocked"));
 	}
+
+	@Test
+	void repeatedFillIsDetectedOnlyForSameFieldAndText() {
+		String last = ExecutionLoopService.actionKey("fill", "uid-1", "Spring Web");
+		assertTrue(ExecutionLoopService.isRepeatedFill(last, "fill", "uid-1", " spring web "));
+		assertFalse(ExecutionLoopService.isRepeatedFill(last, "fill", "uid-1", "Lombok"));
+		assertFalse(ExecutionLoopService.isRepeatedFill(last, "fill", "uid-2", "Spring Web"));
+		assertFalse(ExecutionLoopService.isRepeatedFill(last, "click", "uid-1", "Spring Web"));
+		String afterClick = ExecutionLoopService.actionKey("click", "uid-9", "");
+		assertFalse(ExecutionLoopService.isRepeatedFill(afterClick, "fill", "uid-1", "Spring Web"));
+	}
+
+	@Test
+	void suggestionHintTellsExecutorToPick() {
+		String hint = ExecutionLoopService.suggestionHint(java.util.List.of("Spring Web", "Spring Web Services"));
+		assertTrue(hint.contains("Spring Web | Spring Web Services"));
+		assertTrue(hint.contains("click the matching suggestion"));
+		assertTrue(ExecutionLoopService.suggestionHint(java.util.List.of()).contains("No suggestion"));
+	}
 }

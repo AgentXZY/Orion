@@ -328,7 +328,8 @@ public class LlmClient {
 		// Inputs are NOT demoted after a fill any more: that pushed later form fields
 		// and dialog search boxes out of the capped list.
 		List<DomElement> sorted = new ArrayList<>(elements);
-		sorted.sort((a, b) -> Integer.compare(tagScore(b.getTag()), tagScore(a.getTag())));
+		// Order: open popup items → visible elements → off-screen elements; by tag within each group
+		sorted.sort((a, b) -> Integer.compare(displayScore(b), displayScore(a)));
 
 		// Cap — small models lose focus with very long lists
 		List<DomElement> capped = sorted.size() > maxElements ? sorted.subList(0, maxElements) : sorted;
@@ -354,6 +355,10 @@ public class LlmClient {
 				compact.put("href", e.getHref().length() > 70 ? e.getHref().substring(0, 70) + "..." : e.getHref());
 			if (e.isSelected())
 				compact.put("selected", true);
+			if (e.isInPopup())
+				compact.put("popup", true);
+			if (e.isOffscreen())
+				compact.put("offscreen", true);
 			compactElements.add(compact);
 		}
 		return mapper.writeValueAsString(compactElements);
@@ -483,11 +488,19 @@ public class LlmClient {
 				   OVERALL GOAL is visible on the page (values, selections, added items). If something is missing,
 				   return replan with what is missing instead of doing the final action.
 				9. To type into a field use "fill" directly — it focuses the field; do not click the field first.
+				10. Typing into a search/autocomplete field usually only FILTERS a list — it does not choose anything.
+				    If RESULT OF YOUR LAST ACTION lists suggestions, or elements have "popup": true, your next action is
+				    to click the matching suggestion (or press Enter). Never type the same text into the same field again.
+				11. Elements with "popup": true belong to an open dialog/dropdown — prefer them while it is open.
+				12. Elements with "offscreen": true are on the page but not visible. First
+				    {"action":"scroll","uid":"E5","step_status":"in_progress"}, then act on them next turn.
+				    {"action":"scroll","value":"down"} (or "up") scrolls the page when the target is not listed.
+				13. For a native <select> element use {"action":"select","uid":"E4","value":"option text"}.
 
 				step_status: "final" if this action should finish the step, "in_progress" if the step needs more actions
 				after this one, "already_done" or "blocked" as described above.
 
-				Allowed actions: click | fill | press | navigate | none | replan | complete
+				Allowed actions: click | fill | select | press | scroll | navigate | none | replan | complete
 
 				Return ONLY valid JSON:
 				{"action":"click","uid":"E7","value":"","step_status":"final","reasoning":"one short sentence"}
@@ -524,7 +537,12 @@ public class LlmClient {
 		return false;
 	}
 
-	private int tagScore(String tag) {
+	static int displayScore(DomElement e) {
+		int group = e.isInPopup() ? 2000 : (e.isOffscreen() ? 0 : 1000);
+		return group + tagScore(e.getTag());
+	}
+
+	private static int tagScore(String tag) {
 		if (tag == null)
 			return 0;
 		return switch (tag.toLowerCase()) {
