@@ -66,10 +66,10 @@ public class ExecutionLoopService {
         try (Playwright playwright = Playwright.create()) {
 
             BrowserContext context = playwright.chromium().launchPersistentContext(
-                Paths.get(System.getProperty("user.home"), ".aether-browser-profile"),
+                Paths.get(System.getProperty("user.home"), ".aether-chrome-profile"),
                 new BrowserType.LaunchPersistentContextOptions()
                     .setHeadless(headless)
-                    .setChannel("msedge")
+                    .setChannel("chrome")
                     .setArgs(List.of(
                         "--disable-blink-features=AutomationControlled",
                         "--disable-infobars",
