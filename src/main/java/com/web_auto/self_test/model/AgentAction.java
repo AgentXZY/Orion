@@ -22,6 +22,9 @@ public class AgentAction {
 
 	// Optional fields (added for the planner/executor feedback loop)
 	private String reasoning;
+	/** Visible text/label of the element when it is not in the element list (Java finds it). */
+	@JsonAlias({ "text", "target_text" })
+	private String target;
 	@JsonAlias({ "step_status", "status" })
 	private String stepStatus;
 
@@ -51,6 +54,14 @@ public class AgentAction {
 	public void setValue(String value) {
 		this.value = value;
 	};
+
+	public String getTarget() {
+		return target;
+	}
+
+	public void setTarget(String target) {
+		this.target = target;
+	}
 
 	public String getReasoning() {
 		return reasoning;

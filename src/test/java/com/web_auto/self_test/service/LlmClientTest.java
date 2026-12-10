@@ -53,12 +53,12 @@ class LlmClientTest {
 		DomElement input = element("uuid-2", "input", "Search");
 		client.buildElementList(List.of(button, input), List.of());
 
-		// inputs rank above buttons before any fill → input is E1
-		AgentAction a = client.parseAction("{\"action\":\"click\",\"uid\":\"E2\",\"value\":\"\"}");
+		// input (relevance) order is kept, not re-sorted by tag: button is E1, input is E2
+		AgentAction a = client.parseAction("{\"action\":\"click\",\"uid\":\"E1\",\"value\":\"\"}");
 		assertEquals("uuid-1", a.getUid());
 		assertEquals(AgentAction.STATUS_FINAL, a.getStepStatus()); // legacy default
 
-		AgentAction b = client.parseAction("{\"action\":\"fill\",\"id\":\"e1\",\"value\":\"x\",\"step_status\":\"In_Progress\"}");
+		AgentAction b = client.parseAction("{\"action\":\"fill\",\"id\":\"e2\",\"value\":\"x\",\"step_status\":\"In_Progress\"}");
 		assertEquals("uuid-2", b.getUid());
 		assertEquals(AgentAction.STATUS_IN_PROGRESS, b.getStepStatus());
 

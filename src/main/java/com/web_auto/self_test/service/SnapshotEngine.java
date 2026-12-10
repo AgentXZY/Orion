@@ -79,17 +79,36 @@ public class SnapshotEngine {
                     }
 
                     // Open dialog / dropdown / autocomplete list the element belongs to
-                    const POPUP_SELECTOR = [
+                    // Semantic popups: always trusted
+                    const POPUP_STRONG = [
                         '[role="dialog"]', '[role="alertdialog"]', 'dialog[open]', '[aria-modal="true"]',
-                        '[role="listbox"]', '[role="menu"]',
+                        '[role="listbox"]', '[role="menu"]'
+                    ].join(',');
+                    // Class-name popups: only trusted when the container floats over the page
+                    // (fixed/absolute). Otherwise sites with "dropdown"/"popup" wrappers everywhere
+                    // would flood the popup slots and push real controls (e.g. Search) out.
+                    const POPUP_WEAK = [
                         '[class*="dialog"]', '[class*="modal"]', '[class*="popover"]', '[class*="popup"]',
                         '[class*="dropdown"]', '[class*="autocomplete"]', '[class*="suggest"]'
                     ].join(',');
+                    const isRoot = n => n === document.body || n === document.documentElement;
+                    const floatCache = new Map();
+                    function isFloating(container) {
+                        if (floatCache.has(container)) return floatCache.get(container);
+                        let n = container, floating = false;
+                        for (let i = 0; i < 4 && n && !isRoot(n); i++, n = n.parentElement) {
+                            const p = getComputedStyle(n).position;
+                            if (p === 'fixed' || p === 'absolute') { floating = true; break; }
+                        }
+                        floatCache.set(container, floating);
+                        return floating;
+                    }
                     function inPopup(el) {
                         try {
-                            const c = el.closest(POPUP_SELECTOR);
-                            // body/html classes like "modal-open" must not mark the whole page
-                            return !!c && c !== document.body && c !== document.documentElement;
+                            const strong = el.closest(POPUP_STRONG);
+                            if (strong && !isRoot(strong)) return true;
+                            const weak = el.closest(POPUP_WEAK);
+                            return !!weak && !isRoot(weak) && isFloating(weak);
                         } catch (e) { return false; }
                     }
 
@@ -118,7 +137,30 @@ public class SnapshotEngine {
                             safeTrim(el.getAttribute('title'))                  ||
                             safeTrim(el.value)                                  ||
                             '';
+                        if (text.length > 0 && text.length <= 3) return truncate(withContext(el, text), 80);
                         return truncate(text, 80);
+                    }
+
+                    // Very short labels ("7", "+", "x") are ambiguous: prefer a longer
+                    // aria-label/title (date pickers: "Thursday, January 7, 2027"), else add
+                    // the nearest heading/caption (e.g. the calendar's month) as context.
+                    function withContext(el, text) {
+                        for (const a of ['aria-label', 'title', 'data-date', 'datetime']) {
+                            const v = safeTrim(el.getAttribute(a));
+                            if (v.length > text.length) return v;
+                        }
+                        let n = el.parentElement;
+                        for (let i = 0; i < 6 && n && !isRoot(n); i++, n = n.parentElement) {
+                            const al = safeTrim(n.getAttribute('aria-label'));
+                            if (al && al.length < 40) return text + ' (' + al + ')';
+                            const head = n.querySelector(
+                                'caption,h1,h2,h3,h4,h5,[class*="title"],[class*="caption"],[class*="month"]');
+                            if (head && !head.contains(el)) {
+                                const h = safeTrim(head.innerText).replace(/\\s+/g, ' ');
+                                if (h && h.length < 40) return text + ' (' + h + ')';
+                            }
+                        }
+                        return text;
                     }
 
                     // Selected/checked state, incl. custom widgets that only toggle a class

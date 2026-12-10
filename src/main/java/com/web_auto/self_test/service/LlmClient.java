@@ -328,7 +328,7 @@ public class LlmClient {
 		// Inputs are NOT demoted after a fill any more: that pushed later form fields
 		// and dialog search boxes out of the capped list.
 		List<DomElement> sorted = new ArrayList<>(elements);
-		// Order: open popup items → visible elements → off-screen elements; by tag within each group
+		// Order: open popup items → visible elements → off-screen elements; relevance order within each group
 		sorted.sort((a, b) -> Integer.compare(displayScore(b), displayScore(a)));
 
 		// Cap — small models lose focus with very long lists
@@ -433,6 +433,9 @@ public class LlmClient {
 				- For every step give "expected_outcome": short, observable evidence on the page that the step worked
 				  (URL/page change, visible text, field value, item in cart, download started).
 				- Maximum 12 steps.
+				- Never plan entering payment/card details or personal data. Unless the goal explicitly says to
+				  buy/book/pay, end the plan at the results or review page (e.g. flight search results, cart).
+				  If it does, the last step is clicking the final button; the user will be asked to confirm it.
 				- End when the goal is achieved (item in cart, video playing, file downloaded, form submitted, etc.).
 				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
 
@@ -496,6 +499,11 @@ public class LlmClient {
 				    {"action":"scroll","uid":"E5","step_status":"in_progress"}, then act on them next turn.
 				    {"action":"scroll","value":"down"} (or "up") scrolls the page when the target is not listed.
 				13. For a native <select> element use {"action":"select","uid":"E4","value":"option text"}.
+				14. If the element you need is NOT in Available elements (the list is shortened), do not scroll to
+				    hunt for it: name it by its visible text or label instead of uid, e.g.
+				    {"action":"click","target":"Search Flight","step_status":"final"}. Use the exact visible text.
+				15. Never enter payment/card details. Payment and final booking/order buttons require the user's
+				    confirmation; the system will ask them.
 
 				step_status: "final" if this action should finish the step, "in_progress" if the step needs more actions
 				after this one, "already_done" or "blocked" as described above.
@@ -537,22 +545,15 @@ public class LlmClient {
 		return false;
 	}
 
+	/**
+	 * Group only: popup → visible → off-screen. Within a group the (stable) sort keeps
+	 * the embedding relevance order — tag type no longer outranks relevance, so a
+	 * relevant div/link "Search" button isn't buried under unrelated buttons.
+	 */
 	static int displayScore(DomElement e) {
-		int group = e.isInPopup() ? 2000 : (e.isOffscreen() ? 0 : 1000);
-		return group + tagScore(e.getTag());
+		return e.isInPopup() ? 2 : (e.isOffscreen() ? 0 : 1);
 	}
 
-	private static int tagScore(String tag) {
-		if (tag == null)
-			return 0;
-		return switch (tag.toLowerCase()) {
-		case "input", "textarea" -> 100;
-		case "button" -> 80;
-		case "a" -> 50;
-		case "select" -> 60;
-		default -> 10;
-		};
-	}
 
 	private String bestLabel(DomElement e) {
 		if (e.getText() != null && !e.getText().isBlank())

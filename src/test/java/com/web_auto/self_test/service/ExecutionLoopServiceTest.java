@@ -64,4 +64,20 @@ class ExecutionLoopServiceTest {
 		assertTrue(hint.contains("click the matching suggestion"));
 		assertTrue(ExecutionLoopService.suggestionHint(java.util.List.of()).contains("No suggestion"));
 	}
+
+	@Test
+	void sensitiveLabelsNeedConfirmation() {
+		for (String s : java.util.List.of("Pay Now", "Place your order", "Proceed to Payment", "Book Now",
+				"Confirm Booking", "Buy Now", "Complete purchase", "Proceed to checkout"))
+			assertTrue(ExecutionLoopService.isSensitiveLabel(s), s);
+		for (String s : java.util.List.of("Search Flight", "Add to Cart", "Facebook", "Paypal info",
+				"Booking details", "7 (January 2027)", "Generate"))
+			assertFalse(ExecutionLoopService.isSensitiveLabel(s), s);
+	}
+
+	@Test
+	void scrollThatDidNotMoveIsIneffective() {
+		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
+		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));
+	}
 }

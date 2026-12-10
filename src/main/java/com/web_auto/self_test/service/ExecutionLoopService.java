@@ -39,6 +39,10 @@ public class ExecutionLoopService {
     @Value("${aether.agent.failures-before-replan:3}")
     private int failuresBeforeReplan;
 
+    /** Ask the user before clicking payment / final booking / order buttons. */
+    @Value("${aether.agent.confirm-sensitive:true}")
+    private boolean confirmSensitive;
+
     /** How long to wait for the user to complete a login/CAPTCHA page. */
     @Value("${aether.agent.human-wait-seconds:180}")
     private int humanWaitSeconds;
@@ -259,6 +263,27 @@ public class ExecutionLoopService {
                     continue;
                 }
 
+                // Element not in the list? The executor may name it by visible text instead.
+                if (List.of("fill", "click", "select", "scroll").contains(act)
+                        && (action.getUid() == null || action.getUid().isBlank())
+                        && action.getTarget() != null && !action.getTarget().isBlank()) {
+                    DomElement found = locatorResolver.resolveByText(page, action.getTarget());
+                    if (found != null) {
+                        System.out.println("🔎 Found '" + action.getTarget() + "' by text → <" + found.getTag() + ">");
+                        elements = new ArrayList<>(elements);
+                        elements.add(found);
+                        action.setUid(found.getUid());
+                    } else {
+                        String msg = "REJECTED: no unique visible element with text '" + action.getTarget()
+                            + "' — use an id from the list, a more exact text, or replan";
+                        System.out.println("🚫 " + msg);
+                        executionHistory.add(msg);
+                        lastResult = msg;
+                        consecutiveFailures++;
+                        continue;
+                    }
+                }
+
                 if (List.of("fill", "click", "select").contains(act)
                         && (action.getUid() == null || action.getUid().isBlank())) {
                     String msg = "REJECTED: " + act + " needs an element id from the Available elements list"
@@ -278,6 +303,16 @@ public class ExecutionLoopService {
                     lastResult = msg;
                     consecutiveFailures++;
                     continue;
+                }
+
+                // Safety gate: payment / final booking / order placement needs the user's OK
+                if (confirmSensitive && "click".equals(act)
+                        && isSensitiveLabel(resolveLabel(elements, action.getUid()))) {
+                    String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
+                    if (!askUser("About to click '" + label + "' (payment/booking/order). Allow?")) {
+                        System.out.println("🛑 Not confirmed — stopping before '" + label + "'.");
+                        break;
+                    }
                 }
 
                 // Loop guard: re-typing the same text into the same field never helps
@@ -387,6 +422,28 @@ public class ExecutionLoopService {
         };
     }
 
+    private static final java.util.regex.Pattern SENSITIVE = java.util.regex.Pattern.compile(
+        "(?i)\\b(pay|pay now|make payment|proceed to pay(ment)?|place (your )?order|buy now|purchase|"
+        + "complete (purchase|booking|order)|confirm (and pay|booking|purchase|order|payment)|book now|"
+        + "continue to payment|checkout|submit payment)\\b");
+
+    /** True for buttons/links that spend money or finalise a booking/order. */
+    static boolean isSensitiveLabel(String label) {
+        return label != null && SENSITIVE.matcher(label.replaceAll("\\s+", " ")).find();
+    }
+
+    /** Asks on the console; anything but "yes"/"y" (incl. no console input) means no. */
+    private boolean askUser(String question) {
+        if (headless) return false;
+        System.out.println("\n🙋 " + question + " Type 'yes' and press Enter to allow:");
+        try {
+            String answer = new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine();
+            return answer != null && List.of("yes", "y").contains(answer.trim().toLowerCase());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     static String actionKey(String act, String uid, String value) {
         return act + "|" + uid + "|" + (value == null ? "" : value.trim().toLowerCase());
     }
@@ -447,7 +504,15 @@ public class ExecutionLoopService {
                     getLocator(page, action.getUid()).scrollIntoViewIfNeeded();
                 } else {
                     boolean up = action.getValue() != null && action.getValue().toLowerCase().contains("up");
-                    page.evaluate("dy => window.scrollBy(0, dy * window.innerHeight * 0.8)", up ? -1 : 1);
+                    Object moved = page.evaluate("""
+                        dy => { const before = window.scrollY;
+                                window.scrollBy(0, dy * window.innerHeight * 0.8);
+                                return Math.abs(window.scrollY - before) > 2; }
+                        """, up ? -1 : 1);
+                    page.waitForTimeout(400);
+                    if (!Boolean.TRUE.equals(moved))
+                        return "the page did not move (already at the " + (up ? "top" : "bottom")
+                            + "). Scrolling will not reveal it — use \"target\" with the element's text, or replan";
                 }
                 page.waitForTimeout(400);
             }
