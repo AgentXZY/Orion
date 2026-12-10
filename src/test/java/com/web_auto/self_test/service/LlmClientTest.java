@@ -1,0 +1,84 @@
+package com.web_auto.self_test.service;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.web_auto.self_test.model.AgentAction;
+import com.web_auto.self_test.model.DomElement;
+import com.web_auto.self_test.model.PlanStep;
+
+/** Pure unit tests: no Spring context, no network, no browser. */
+class LlmClientTest {
+
+	private final ObjectMapper mapper = new ObjectMapper();
+
+	@Test
+	void extractJsonHandlesFencesProseAndTrailingObjects() {
+		assertEquals("{\"a\":1}", LlmClient.extractJson("```json\n{\"a\":1}\n```"));
+		assertEquals("{\"a\":1}", LlmClient.extractJson("Sure! Here you go: {\"a\":1} hope it helps"));
+		assertEquals("{\"a\":1}", LlmClient.extractJson("{\"a\":1}{\"b\":2}"));
+		// braces inside strings must not break depth counting
+		assertEquals("{\"v\":\"x}y{\"}", LlmClient.extractJson("{\"v\":\"x}y{\"}"));
+		assertEquals("", LlmClient.extractJson("no json here"));
+		assertEquals("", LlmClient.extractJson("{\"truncated\": "));
+	}
+
+	@Test
+	void parsesStructuredAndLegacyPlans() throws Exception {
+		LlmClient client = new LlmClient();
+
+		List<PlanStep> structured = client.parsePlanSteps(mapper.readTree("""
+				{"url":"https://x.com","steps":[
+				  {"instruction":"Click search","expected_outcome":"Search box focused"},
+				  {"instruction":"Fill query"}]}
+				"""));
+		assertEquals(2, structured.size());
+		assertEquals("Click search", structured.get(0).getInstruction());
+		assertEquals("Search box focused", structured.get(0).getExpectedOutcome());
+
+		List<PlanStep> legacy = client.parsePlanSteps(mapper.readTree("{\"plan\":[\"a\",\"b\",\"c\"]}"));
+		assertEquals(3, legacy.size());
+		assertEquals("b", legacy.get(1).getInstruction());
+	}
+
+	@Test
+	void translatesShortIdsAndDefaultsStepStatus() throws Exception {
+		LlmClient client = new LlmClient();
+		DomElement button = element("uuid-1", "button", "Add to Cart");
+		DomElement input = element("uuid-2", "input", "Search");
+		client.buildElementList(List.of(button, input), List.of());
+
+		// inputs rank above buttons before any fill → input is E1
+		AgentAction a = client.parseAction("{\"action\":\"click\",\"uid\":\"E2\",\"value\":\"\"}");
+		assertEquals("uuid-1", a.getUid());
+		assertEquals(AgentAction.STATUS_FINAL, a.getStepStatus()); // legacy default
+
+		AgentAction b = client.parseAction("{\"action\":\"fill\",\"id\":\"e1\",\"value\":\"x\",\"step_status\":\"In_Progress\"}");
+		assertEquals("uuid-2", b.getUid());
+		assertEquals(AgentAction.STATUS_IN_PROGRESS, b.getStepStatus());
+
+		AgentAction unknown = client.parseAction("{\"action\":\"click\",\"uid\":\"E99\"}");
+		assertTrue(unknown.getUid().isEmpty());
+	}
+
+	@Test
+	void emptyPlanIsExhausted() {
+		LlmClient client = new LlmClient();
+		assertTrue(client.isPlanExhausted()); // empty plan
+		client.resetPlan();
+		assertEquals("No plan", client.getCurrentPlanStep());
+	}
+
+	private static DomElement element(String uid, String tag, String text) {
+		DomElement e = new DomElement();
+		e.setUid(uid);
+		e.setTag(tag);
+		e.setText(text);
+		return e;
+	}
+}

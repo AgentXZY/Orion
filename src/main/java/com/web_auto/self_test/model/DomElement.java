@@ -12,8 +12,12 @@ public class DomElement {
     private String value;
     private boolean enabled;
     private String href;
+    private boolean selected; // checked / aria-selected / "selected|active" class
 
     public DomElement() {}
+
+    public boolean isSelected() { return selected; }
+    public void setSelected(boolean selected) { this.selected = selected; }
 
     public String getUid() { return uid; }
     public void setUid(String uid) { this.uid = uid; }

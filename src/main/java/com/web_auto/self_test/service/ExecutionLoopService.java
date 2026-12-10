@@ -4,12 +4,14 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Download;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
@@ -29,6 +31,18 @@ public class ExecutionLoopService {
     @Value("${aether.agent.headless:false}")
     private boolean headless;
 
+    /** Upper bound on planner re-invocations per run (cost guard). */
+    @Value("${aether.agent.max-replans:3}")
+    private int maxReplans;
+
+    /** Failed / ineffective actions in a row before the planner is asked to replan. */
+    @Value("${aether.agent.failures-before-replan:3}")
+    private int failuresBeforeReplan;
+
+    /** How long to wait for the user to complete a login/CAPTCHA page. */
+    @Value("${aether.agent.human-wait-seconds:180}")
+    private int humanWaitSeconds;
+
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
                                 LlmClient llmClient
@@ -37,7 +51,7 @@ public class ExecutionLoopService {
         this.locatorResolver = locatorResolver;
         this.llmClient       = llmClient;
     }
-    
+
     private boolean isFillable(String uid, List<DomElement> elements) {
         return elements.stream()
             .filter(e -> uid != null && uid.equals(e.getUid()))
@@ -77,13 +91,11 @@ public class ExecutionLoopService {
                     ))
             );
 
-            Page page = context.newPage();
-            applyStealthScripts(page);
+            applyStealthScripts(context); // context-level so new tabs get it too
 
             // Download handler — saves to ~/Downloads automatically
-                        final boolean[] downloadComplete = {false};
-
-            page.onDownload(download -> {
+            final boolean[] downloadComplete = {false};
+            Consumer<Download> onDownload = download -> {
                 try {
                     var dest = Paths.get(System.getProperty("user.home"),
                         "Downloads", download.suggestedFilename());
@@ -93,44 +105,71 @@ public class ExecutionLoopService {
                 } catch (Exception e) {
                     System.out.println("⚠️  Download save failed: " + e.getMessage());
                 }
+            };
+
+            // Follow new tabs/popups (target=_blank links, download pages):
+            // the agent always works on the most recently opened tab.
+            final Page[] activePage = {null};
+            context.onPage(p -> {
+                p.onDownload(onDownload);
+                if (activePage[0] != null && activePage[0] != p)
+                    System.out.println("🗂️  New tab opened — switching to it");
+                activePage[0] = p;
             });
 
-            // Stuck detection state
-            String lastUrl        = "";
-            int    sameUrlCount   = 0;
-            String lastClickedUid = "";
-            int    sameClickCount = 0;
+            Page page = context.newPage();
+            if (activePage[0] == null) activePage[0] = page;
+
+            // ── Bootstrap: planner picks the start URL and the initial plan ──
+            // (no snapshot/embedding of about:blank)
+            String startUrl = llmClient.plan(goal, "", "", List.of(), executionHistory, null);
+            page.navigate(startUrl);
+            executionHistory.add("navigate: " + startUrl);
+            String lastResult = "Navigated to " + startUrl;
+
+            // Recovery state
+            int    consecutiveFailures = 0;
+            int    replans             = 0;
+            String pendingReplanReason = null;   // set by executor "replan"/"blocked"
+            String lastClickedUid      = "";
+            int    sameClickCount      = 0;
 
             for (int step = 1; step <= maxSteps; step++) {
 
                 // Stop immediately if a file was downloaded
                 if (downloadComplete[0]) {
                     System.out.println("🎯 Download complete — stopping after " + (step-1) + " steps.");
+                    if (!llmClient.isPlanExhausted())
+                        System.out.println("⚠️  The download happened before the plan finished ("
+                            + llmClient.getCurrentPlanStep() + ") — the result may be incomplete.");
                     break;
+                }
+
+                // Switch to a newly opened tab; fall back if the active tab was closed
+                if (activePage[0] != null && activePage[0].isClosed()) {
+                    List<Page> open = context.pages();
+                    activePage[0] = open.isEmpty() ? null : open.get(open.size() - 1);
+                }
+                if (activePage[0] == null) { System.out.println("❌ All tabs closed — stopping."); break; }
+                if (activePage[0] != page) {
+                    page = activePage[0];
+                    try { page.waitForLoadState(); } catch (Exception ignored) {}
+                    lastResult += " (a new tab opened; now working in it)";
                 }
 
                 String currentUrl = page.url();
                 System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
                 System.out.println("📋 " + llmClient.getCurrentPlanStep());
 
-                // ── Stuck detection ───────────────────────────────────────────
-                if (currentUrl.equals(lastUrl)) {
-                    sameUrlCount++;
-                } else {
-                    sameUrlCount   = 0;
-                    sameClickCount = 0;
-                    lastClickedUid = "";
-                }
-                lastUrl = currentUrl;
-
-                // Only detect stuck on repeated identical clicks (not URL-based)
-                // URL never changes on SPAs like start.spring.io so don't use sameUrlCount
-                boolean isStuck = sameClickCount >= 3;
-                if (isStuck) {
-                    System.out.println("⚠️  Same element clicked 3x — advancing plan step.");
-                    sameClickCount = 0;
-                    lastClickedUid = "";
-                    llmClient.advancePlanStep();
+                // Login / CAPTCHA: hand over to the human instead of automating credentials
+                if (snapshotEngine.isAuthWall(page)) {
+                    if (!waitForHuman(page)) {
+                        System.out.println("🛑 Sign-in/verification was not completed — stopping.");
+                        break;
+                    }
+                    executionHistory.add("user completed sign-in/verification");
+                    lastResult = "The user completed sign-in/verification manually";
+                    continue; // fresh snapshot of wherever the site sent us
                 }
 
                 List<DomElement> elements;
@@ -142,27 +181,110 @@ public class ExecutionLoopService {
                     page.waitForTimeout(1500);
                     continue;
                 }
+                String pageState = snapshotEngine.capturePageState(page);
 
-                AgentAction action = llmClient.getNextAction(goal, currentUrl, elements, executionHistory);
+                // ── Recovery: replan when the executor is blocked or keeps failing ──
+                String replanReason = replanReason(pendingReplanReason, consecutiveFailures,
+                    failuresBeforeReplan, sameClickCount, lastResult);
+                pendingReplanReason = null;
+                if (replanReason != null) {
+                    if (replans < maxReplans) {
+                        replans++;
+                        System.out.println("🔁 Replanning (" + replans + "/" + maxReplans + "): " + replanReason);
+                        try {
+                            String url = llmClient.plan(goal, currentUrl, pageState, elements,
+                                executionHistory, replanReason);
+                            executionHistory.add("REPLAN: " + replanReason);
+                            consecutiveFailures = 0;
+                            sameClickCount = 0;
+                            lastClickedUid = "";
+                            if (!url.isBlank() && !url.equals(currentUrl)) {
+                                page.navigate(url);
+                                executionHistory.add("navigate: " + url);
+                                lastResult = "Replanned and navigated to " + url;
+                                continue; // fresh snapshot of the new page
+                            }
+                            lastResult = "Replanned on the current page";
+                        } catch (Exception e) {
+                            System.err.println("⚠️  Replan failed: " + e.getMessage());
+                        }
+                    } else {
+                        System.out.println("⚠️  Max replans reached — continuing with the current plan.");
+                        consecutiveFailures = 0;
+                        sameClickCount = 0;
+                    }
+                }
 
-                String act = action.getAction() == null ? "" : action.getAction().toLowerCase();
+                // ── Executor ────────────────────────────────────────────────
+                AgentAction action;
+                try {
+                    action = llmClient.getNextAction(goal, currentUrl, pageState, elements,
+                        executionHistory, lastResult);
+                } catch (Exception e) {
+                    String msg = shortMessage(e);
+                    System.err.println("⚠️  Executor LLM call failed: " + msg);
+                    lastResult = "LLM error: " + msg;
+                    consecutiveFailures++;
+                    page.waitForTimeout(1500);
+                    continue;
+                }
+
+                String act    = action.getAction() == null ? "" : action.getAction().toLowerCase();
+                String status = action.getStepStatus();
                 System.out.println("🤖 [" + act.toUpperCase() + "] uid=" + action.getUid()
-                    + " value=" + action.getValue());
+                    + " value=" + action.getValue() + " status=" + status);
 
                 if ("complete".equals(act)) {
                     System.out.println("🎯 Task complete in " + step + " steps!");
                     break;
                 }
 
+                if ("replan".equals(act) || AgentAction.STATUS_BLOCKED.equals(status)) {
+                    pendingReplanReason = "Executor blocked on '" + llmClient.getCurrentPlanStep() + "': "
+                        + (action.getReasoning() == null ? "no reason given" : action.getReasoning());
+                    executionHistory.add("BLOCKED: " + llmClient.getCurrentPlanStep());
+                    continue;
+                }
+
+                if ("none".equals(act) || AgentAction.STATUS_ALREADY_DONE.equals(status)) {
+                    String done = llmClient.getCurrentPlanStep();
+                    llmClient.advancePlanStep();
+                    executionHistory.add("verified: " + done);
+                    lastResult = "Step judged already achieved: " + done;
+                    consecutiveFailures = 0;
+                    System.out.println("☑️  " + lastResult);
+                    continue;
+                }
+
+                if (("fill".equals(act) || "click".equals(act))
+                        && (action.getUid() == null || action.getUid().isBlank())) {
+                    String msg = "REJECTED: " + act + " needs an element id from the Available elements list"
+                        + " (the id was missing or unknown)";
+                    System.out.println("🚫 " + msg);
+                    executionHistory.add(msg);
+                    lastResult = msg;
+                    consecutiveFailures++;
+                    continue;
+                }
+
+                if ("fill".equals(act) && !isFillable(action.getUid(), elements)) {
+                    String msg = "REJECTED: '" + resolveLabel(elements, action.getUid())
+                        + "' is not a text field; pick the input or click it first";
+                    System.out.println("🚫 " + msg);
+                    executionHistory.add(msg);
+                    lastResult = msg;
+                    consecutiveFailures++;
+                    continue;
+                }
+
                 try {
-                	if ("fill".equals(act) && !isFillable(action.getUid(), elements)) {
-                	    String msg = "REJECTED: '" + resolveLabel(elements, action.getUid())
-                	        + "' is not a text field; pick the input or click it first";
-                	    System.out.println("🚫 " + msg);
-                	    executionHistory.add(msg);
-                	    continue;
-                	}
-                    executeAction(page, action, act, elements);
+                    String urlBefore = page.url();
+                    snapshotEngine.startChangeTracking(page);
+                    String verifyNote = executeAction(page, action, act, elements);
+                    page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
+                    boolean pageChanged = activePage[0] != page   // new tab opened
+                        || downloadComplete[0]
+                        || snapshotEngine.hasChangedSinceTracking(page, urlBefore);
 
                     // Log with human-readable label, not raw UUID
                     String label = resolveLabel(elements, action.getUid());
@@ -172,32 +294,43 @@ public class ExecutionLoopService {
                         act.equals("press")    ? action.getValue() :
                         label
                     );
-                    executionHistory.add(historyEntry);
-                    System.out.println("✅ " + historyEntry);
 
-                 // The first navigate is the bootstrap (URL from the planner), not a plan step
-                    if (!(step == 1 && "navigate".equals(act))) {
-                        llmClient.advancePlanStep();
+                    boolean effective = isEffective(act, pageChanged, verifyNote,
+                        isFillable(action.getUid(), elements));
+                    if (effective) {
+                        consecutiveFailures = 0;
+                        executionHistory.add(historyEntry);
+                        lastResult = "OK: " + historyEntry
+                            + (pageChanged ? " (page changed)" : " (no visible page change)");
+                        System.out.println("✅ " + historyEntry);
+                        // Advance only when the executor said this action finishes the step
+                        if (AgentAction.STATUS_FINAL.equals(status)) {
+                            llmClient.advancePlanStep();
+                        }
+                    } else {
+                        consecutiveFailures++;
+                        String why = verifyNote.isBlank() ? "no visible page change" : verifyNote;
+                        executionHistory.add("INEFFECTIVE: " + historyEntry + " — " + why);
+                        lastResult = "INEFFECTIVE: " + historyEntry + " — " + why;
+                        System.out.println("⚠️  " + lastResult);
                     }
 
                     // Track repeated clicks on same element
-                if ("click".equals(act) && action.getUid() != null) {
-                    if (action.getUid().equals(lastClickedUid)) {
-                        sameClickCount++;
-                    } else {
-                        sameClickCount = 0;
-                        lastClickedUid = action.getUid();
+                    if ("click".equals(act) && action.getUid() != null) {
+                        if (action.getUid().equals(lastClickedUid)) {
+                            sameClickCount++;
+                        } else {
+                            sameClickCount = 0;
+                            lastClickedUid = action.getUid();
+                        }
                     }
-                }
-
-                    page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
 
                 } catch (Exception e) {
-                	String msg = e.getMessage() == null ? "unknown error"
-                		    : e.getMessage().replaceAll("\\s+", " ");
-                		if (msg.length() > 220) msg = msg.substring(0, 220) + "...";
+                    String msg = shortMessage(e);
                     System.err.println("⚠️  Action failed: " + msg);
                     executionHistory.add("FAILED: " + act + " — " + msg);
+                    lastResult = "FAILED: " + act + " — " + msg;
+                    consecutiveFailures++;
                 }
             }
 
@@ -209,10 +342,45 @@ public class ExecutionLoopService {
         }
     }
 
+    // ── Verification / recovery decisions (pure, unit-tested) ───────────────
+
+    /**
+     * Deterministic verification of an executed action.
+     * fill: the field must contain the typed value (verifyNote empty).
+     * click: must produce an observable page change.
+     * navigate / press: succeeded if they did not throw.
+     */
+    static boolean isEffective(String act, boolean pageChanged, String verifyNote, boolean targetIsField) {
+        if (verifyNote != null && !verifyNote.isBlank()) return false;
+        return switch (act) {
+            // clicking a text field just focuses it — often no DOM change, still fine
+            case "click" -> pageChanged || targetIsField;
+            default -> true;
+        };
+    }
+
+    /** Returns why a replan is needed, or null if execution should continue. */
+    static String replanReason(String pendingReason, int consecutiveFailures, int failureThreshold,
+                               int sameClickCount, String lastResult) {
+        if (pendingReason != null) return pendingReason;
+        if (consecutiveFailures >= failureThreshold)
+            return consecutiveFailures + " consecutive failed or ineffective actions. Last result: " + lastResult;
+        if (sameClickCount >= 2)
+            return "The same element was clicked 3 times in a row without completing the step. Last result: " + lastResult;
+        return null;
+    }
+
+    private static String shortMessage(Exception e) {
+        String msg = e.getMessage() == null ? e.getClass().getSimpleName()
+            : e.getMessage().replaceAll("\\s+", " ");
+        return msg.length() > 220 ? msg.substring(0, 220) + "..." : msg;
+    }
+
     // ── Action execution ─────────────────────────────────────────────────────
 
-    private void executeAction(Page page, AgentAction action, String act,
-                               List<DomElement> elements) {
+    /** Executes the action; returns a verification problem description, or "" if none. */
+    private String executeAction(Page page, AgentAction action, String act,
+                                 List<DomElement> elements) {
         switch (act) {
 
             case "navigate" -> {
@@ -240,16 +408,19 @@ public class ExecutionLoopService {
                     page.waitForTimeout(100);
                 } catch (Exception ignored) {}
                 typeHumanLike(locator, action.getValue());
+                // Verify before Enter — submitting may navigate away from the field
+                String note = verifyFilled(locator, action.getValue());
                 // Auto-press Enter only for search inputs
                 if (isSearchInput(action.getUid(), elements)) {
                     page.waitForTimeout(200);
                     locator.press("Enter");
                     System.out.println("↵  Enter pressed (search input)");
                 }
+                return note;
             }
 
             case "press" -> {
-                String key = action.getValue() != null ? action.getValue() : "Enter";
+                String key = action.getValue() != null && !action.getValue().isBlank() ? action.getValue() : "Enter";
                 if (action.getUid() != null && !action.getUid().isBlank()) {
                     getLocator(page, action.getUid()).press(key);
                 } else {
@@ -257,8 +428,33 @@ public class ExecutionLoopService {
                 }
             }
 
-            default -> System.out.println("⚠️  Unknown action: " + act);
+            default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
         }
+        return "";
+    }
+
+    /** Reads the field back; returns "" if it contains the expected text. */
+    private String verifyFilled(Locator locator, String expected) {
+        if (expected == null || expected.isBlank()) return "";
+        String actual;
+        try {
+            actual = locator.inputValue(new Locator.InputValueOptions().setTimeout(2000));
+        } catch (Exception e) {
+            try {
+                actual = locator.innerText(new Locator.InnerTextOptions().setTimeout(2000)); // contenteditable
+            } catch (Exception e2) {
+                return ""; // cannot read back — don't penalise
+            }
+        }
+        return fieldMatches(actual, expected) ? ""
+            : "field shows '" + actual + "' instead of '" + expected + "'";
+    }
+
+    static boolean fieldMatches(String actual, String expected) {
+        if (actual == null) return false;
+        String a = actual.replaceAll("\\s+", " ").trim().toLowerCase();
+        String e = expected.replaceAll("\\s+", " ").trim().toLowerCase();
+        return a.contains(e); // allows autocomplete reformatting, e.g. "Delhi" → "Delhi (DEL)"
     }
 
     // ── Click with 3 fallbacks ───────────────────────────────────────────────
@@ -354,8 +550,29 @@ public class ExecutionLoopService {
     }
 
 
-    private void applyStealthScripts(Page page) {
-        page.addInitScript("""
+    /**
+     * Waits (headed mode only) for the user to finish a login/CAPTCHA in the
+     * browser window. The agent never types credentials. Returns true once the
+     * page is no longer an auth wall.
+     */
+    private boolean waitForHuman(Page page) {
+        if (headless) return false;
+        System.out.println("🔐 Sign-in or verification required at " + page.url());
+        System.out.println("   Please complete it in the browser window. Waiting up to "
+            + humanWaitSeconds + "s... (the session is saved in the agent's Chrome profile)");
+        long deadline = System.currentTimeMillis() + humanWaitSeconds * 1000L;
+        while (System.currentTimeMillis() < deadline) {
+            page.waitForTimeout(2000);
+            if (page.isClosed() || !snapshotEngine.isAuthWall(page)) {
+                System.out.println("✅ Continuing after sign-in/verification.");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void applyStealthScripts(BrowserContext context) {
+        context.addInitScript("""
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             Object.defineProperty(navigator, 'plugins',   { get: () => [1,2,3,4,5] });
             Object.defineProperty(navigator, 'languages', { get: () => ['en-US','en'] });

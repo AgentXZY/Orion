@@ -1,9 +1,11 @@
 package com.web_auto.self_test.service;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -13,27 +15,36 @@ import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.web_auto.self_test.model.AgentAction;
 import com.web_auto.self_test.model.DomElement;
+import com.web_auto.self_test.model.PlanStep;
 
 /**
- * LlmClient v3 — two key improvements:
+ * LlmClient v4 — planner + executor with a feedback loop.
  *
  * 1. SHORT ID MAP: The LLM never sees UUIDs. Every snapshot builds a fresh
  * E1/E2/E3... → real UUID map. The LLM returns "E3", we swap the real UUID back
  * before Playwright touches it. This eliminates UUID hallucination.
  *
- * 2. PLANNER + EXECUTOR split: On the first call (bootstrap), the LLM produces
- * both a starting URL AND a step-by-step plan. Every subsequent call is the
- * executor: given the current plan step, pick one browser action. This keeps
- * the model focused — it doesn't have to simultaneously plan and execute.
+ * 2. PLANNER (PLANNER_MODEL): {@link #plan} produces a start URL and a list of
+ * {@link PlanStep}s (instruction + expected outcome). It is called once at
+ * bootstrap and again whenever the execution loop decides to replan; on a
+ * replan it sees the current page state, history and the failure reason.
+ *
+ * 3. EXECUTOR (LLM_MODEL): {@link #getNextAction} picks one browser action for
+ * the current plan step and reports a step status (in_progress / final /
+ * already_done / blocked) so the loop only advances the plan on evidence.
  */
 @Service
 public class LlmClient {
 
+	private static final int MAX_ATTEMPTS = 3;
+	private static final int HISTORY_WINDOW = 12;
+
 	private final ObjectMapper mapper = new ObjectMapper();
-	private final HttpClient httpClient = HttpClient.newHttpClient();
+	private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
 
 	@Value("${API_URL}")
 	private String apiUrl;
@@ -45,13 +56,24 @@ public class LlmClient {
 	private String llmModel; // executor — cheap, runs every step
 
 	@Value("${PLANNER_MODEL}")
-	private String plannerModel; // planner — smart, runs once per task
+	private String plannerModel; // planner — smart, runs at bootstrap and on replans
+
+	/** Send response_format=json_object. Disable for models/routes that reject it. */
+	@Value("${aether.llm.json-mode:true}")
+	private boolean jsonMode;
+
+	@Value("${aether.llm.timeout-seconds:60}")
+	private int timeoutSeconds;
+
+	/** Max elements shown to the executor per step. */
+	@Value("${aether.llm.max-elements:40}")
+	private int maxElements = 40;
 
 	// Short-ID → real UUID for current snapshot. Rebuilt every call.
 	private final Map<String, String> shortIdToUid = new HashMap<>();
 
-	// Plan produced by planner on step 1. Carried across all steps.
-	private List<String> plan = new ArrayList<>();
+	// Current plan. Replaced on every (re)plan.
+	private List<PlanStep> plan = new ArrayList<>();
 	private int planStep = 0;
 
 	public void resetPlan() {
@@ -60,138 +82,147 @@ public class LlmClient {
 		shortIdToUid.clear();
 	}
 
-	public AgentAction getNextAction(String goal, String currentUrl, List<DomElement> elements,
-			List<String> executionHistory) {
-		try {
-			boolean isBootstrap = currentUrl == null || currentUrl.isBlank() || currentUrl.equals("about:blank");
+	// ── Planner ─────────────────────────────────────────────────────────────────
 
-			// ── Build short-ID map for this snapshot ──────────────────────────
-			shortIdToUid.clear();
-			List<Map<String, Object>> compactElements = new ArrayList<>();
+	/**
+	 * Creates (bootstrap) or revises (replan) the plan.
+	 *
+	 * @param failureReason null for the initial plan; otherwise why we are replanning
+	 * @return URL to navigate to, or "" to stay on the current page
+	 */
+	public String plan(String goal, String currentUrl, String pageState, List<DomElement> elements,
+			List<String> executionHistory, String failureReason) throws Exception {
+		boolean isBootstrap = failureReason == null;
+		String prompt = buildPlannerPrompt(goal, currentUrl, pageState, labelsOnly(elements),
+				recentHistory(executionHistory), failureReason);
 
-			// Rank: after a fill action, promote links/buttons over inputs
-			boolean alreadyFilled = executionHistory.stream().anyMatch(h -> h.startsWith("fill:"));
+		System.out.println("🧠 Planner model: " + plannerModel + (isBootstrap ? " (initial plan)" : " (REPLAN)"));
+		String raw = callLlm(prompt, plannerModel);
 
-			List<DomElement> sorted = new ArrayList<>(elements);
-			sorted.sort((a, b) -> Integer.compare(tagScore(b.getTag(), alreadyFilled),
-					tagScore(a.getTag(), alreadyFilled)));
+		JsonNode node = mapper.readTree(raw);
+		List<PlanStep> steps = parsePlanSteps(node);
+		String url = node.path("url").asText("").trim();
 
-			// Cap at 25 — small models lose focus above this
-			List<DomElement> capped = sorted.size() > 25 ? sorted.subList(0, 25) : sorted;
-
-			for (int i = 0; i < capped.size(); i++) {
-				DomElement e = capped.get(i);
-				String shortId = "E" + (i + 1);
-				shortIdToUid.put(shortId, e.getUid());
-
-				String label = bestLabel(e);
-				if (label.isBlank())
-					continue;
-
-				Map<String, Object> compact = new LinkedHashMap<>();
-				compact.put("id", shortId);
-				compact.put("tag", e.getTag() != null ? e.getTag() : "");
-				compact.put("label", label);
-				if (e.getPlaceholder() != null && !e.getPlaceholder().isBlank())
-					compact.put("placeholder", e.getPlaceholder());
-				if (e.getHref() != null && !e.getHref().isBlank())
-					compact.put("href", e.getHref().length() > 70 ? e.getHref().substring(0, 70) + "..." : e.getHref());
-				compactElements.add(compact);
+		if (isBootstrap) {
+			// Sanity check: extract key nouns from goal and verify URL contains
+			// at least one of them. If not, fall back to Google search.
+			if (url.isBlank() || !urlMatchesGoal(url, goal)) {
+				System.out.println("⚠️  Planner URL '" + url
+						+ "' doesn't match goal keywords — falling back to Google search.");
+				steps.add(0, new PlanStep("Fill the search box with '" + goal + "'",
+						"Google search results for the query are shown"));
+				steps.add(1, new PlanStep("Click the most relevant search result",
+						"The relevant website is open"));
+				url = "https://www.google.com";
 			}
-
-			String elemJson = mapper.writeValueAsString(compactElements);
-			String historyStr = executionHistory.isEmpty() ? "None" : String.join(" → ", executionHistory);
-
-			String promptText;
-
-			if (isBootstrap) {
-				// ── PLANNER: produce URL + step plan ─────────────────────────
-				promptText = buildPlannerPrompt(goal);
-			} else {
-				// ── EXECUTOR: pick one action for current plan step ───────────
-				String currentStep = plan.isEmpty() ? "Complete the goal: " + goal
-						: (planStep < plan.size() ? plan.get(planStep)
-								: "Goal should be complete — return complete action");
-
-				promptText = buildExecutorPrompt(goal, currentUrl, currentStep, historyStr, elemJson);
-			}
-
-			String modelToUse = isBootstrap ? plannerModel : llmModel;
-			if (isBootstrap)
-				System.out.println("🧠 Planner model: " + plannerModel);
-			String raw = callLlm(promptText, modelToUse);
-
-			// Bootstrap: parse as planner response (has url + plan)
-			if (isBootstrap) {
-				var node = mapper.readTree(raw);
-				String url = node.has("url") ? node.get("url").asText() : "";
-				if (node.has("plan")) {
-					plan = new ArrayList<>();
-					for (var s : node.get("plan"))
-						plan.add(s.asText());
-				}
-
-				// Sanity check: extract key nouns from goal and verify URL contains
-				// at least one of them. If not, fall back to Google search.
-				if (!urlMatchesGoal(url, goal)) {
-					System.out.println("⚠️  Planner URL '" + url
-							+ "' doesn't match goal keywords — falling back to Google search.");
-					// Prepend a search step so the agent finds the right site
-					plan.add(0, "Fill the search box with '" + goal + "'");
-					plan.add(1, "Click the most relevant search result");
-					url = "https://www.google.com";
-				}
-
-				System.out.println("📋 Plan (" + plan.size() + " steps): " + plan);
-				System.out.println("🌐 Starting URL: " + url);
-
-				AgentAction navigate = new AgentAction();
-				navigate.setAction("navigate");
-				navigate.setUid("");
-				navigate.setValue(url);
-				return navigate;
-			}
-
-			// Executor: parse as action
-			AgentAction action = mapper.readValue(raw, AgentAction.class);
-
-			// Translate short ID → real UUID
-			String shortId = action.getUid();
-			if (shortId != null && shortId.matches("E\\d+")) {
-				String realUid = shortIdToUid.get(shortId);
-				if (realUid != null) {
-					System.out.println("🔑 " + shortId + " → " + realUid);
-					action.setUid(realUid);
-				} else {
-					System.out.println("⚠️  Unknown id '" + shortId + "' — clearing");
-					action.setUid("");
-				}
-			}
-
-			// Advance plan step when action succeeds (caller should call advancePlan)
-			return action;
-
-		} catch (Exception e) {
-			System.err.println("❌ LLM call failed: " + e.getMessage());
-			throw new RuntimeException("LLM call failed", e);
 		}
+
+		if (steps.isEmpty())
+			steps.add(new PlanStep("Complete the goal: " + goal, "The goal is visibly achieved"));
+
+		plan = steps;
+		planStep = 0;
+
+		System.out.println("📋 Plan (" + plan.size() + " steps):");
+		for (int i = 0; i < plan.size(); i++)
+			System.out.println("   " + (i + 1) + ". " + plan.get(i));
+		if (!url.isBlank())
+			System.out.println("🌐 Planner URL: " + url);
+		return url;
 	}
 
-	/** Call after a successful action to advance the plan. */
+	/** Accepts {"steps":[{instruction,expected_outcome}]} or legacy {"plan":["..."]}. */
+	List<PlanStep> parsePlanSteps(JsonNode node) {
+		List<PlanStep> steps = new ArrayList<>();
+		JsonNode arr = node.has("steps") ? node.get("steps") : node.get("plan");
+		if (arr == null || !arr.isArray())
+			return steps;
+		for (JsonNode s : arr) {
+			if (s.isTextual()) {
+				steps.add(new PlanStep(s.asText(), ""));
+			} else if (s.isObject()) {
+				PlanStep p = mapper.convertValue(s, PlanStep.class);
+				if (p.getInstruction() == null && s.has("step"))
+					p.setInstruction(s.get("step").asText());
+				if (p.getInstruction() != null && !p.getInstruction().isBlank())
+					steps.add(p);
+			}
+		}
+		return steps;
+	}
+
+	// ── Executor ────────────────────────────────────────────────────────────────
+
+	public AgentAction getNextAction(String goal, String currentUrl, String pageState, List<DomElement> elements,
+			List<String> executionHistory, String lastResult) throws Exception {
+
+		String elemJson = buildElementList(elements, executionHistory);
+
+		String currentStep;
+		String expected;
+		if (isPlanExhausted()) {
+			currentStep = "All plan steps are done. Check PAGE STATE: if the goal is achieved return complete, otherwise return replan.";
+			expected = "The overall goal is visibly achieved";
+		} else {
+			PlanStep s = plan.get(planStep);
+			currentStep = "(" + (planStep + 1) + "/" + plan.size() + ") " + s.getInstruction();
+			expected = s.getExpectedOutcome() == null || s.getExpectedOutcome().isBlank() ? "(not specified)"
+					: s.getExpectedOutcome();
+		}
+
+		String promptText = buildExecutorPrompt(goal, currentUrl, currentStep, expected, pageState,
+				lastResult == null ? "None" : lastResult, recentHistory(executionHistory), elemJson);
+
+		String raw = callLlm(promptText, llmModel);
+		return parseAction(raw);
+	}
+
+	/** Parses executor JSON and translates the short ID back to the real UUID. */
+	AgentAction parseAction(String raw) throws Exception {
+		AgentAction action = mapper.readValue(raw, AgentAction.class);
+
+		String shortId = action.getUid();
+		if (shortId != null && shortId.trim().toUpperCase().matches("E\\d+")) {
+			String realUid = shortIdToUid.get(shortId.trim().toUpperCase());
+			if (realUid != null) {
+				System.out.println("🔑 " + shortId + " → " + realUid);
+				action.setUid(realUid);
+			} else {
+				System.out.println("⚠️  Unknown id '" + shortId + "' — clearing");
+				action.setUid("");
+			}
+		}
+		if (action.getReasoning() != null && !action.getReasoning().isBlank())
+			System.out.println("💭 " + action.getReasoning());
+		return action;
+	}
+
+	/** Call after a verified step to advance the plan. */
 	public void advancePlanStep() {
-		if (planStep < plan.size() - 1)
+		if (planStep < plan.size())
 			planStep++;
+	}
+
+	public boolean isPlanExhausted() {
+		return planStep >= plan.size();
 	}
 
 	public String getCurrentPlanStep() {
 		if (plan.isEmpty())
 			return "No plan";
 		if (planStep >= plan.size())
-			return "Plan complete";
+			return "Plan complete — awaiting verification of the goal";
 		return "Step " + (planStep + 1) + "/" + plan.size() + ": " + plan.get(planStep);
 	}
 
 	// ── HTTP ────────────────────────────────────────────────────────────────────
+
+	/** Marker for errors worth retrying (rate limits, server errors, malformed output). */
+	private static class RetryableLlmException extends IOException {
+		RetryableLlmException(String msg) {
+			super(msg);
+		}
+	}
 
 	private String callLlm(String prompt, String model) throws Exception {
 		Map<String, Object> message = new HashMap<>();
@@ -200,63 +231,189 @@ public class LlmClient {
 
 		Map<String, Object> body = new HashMap<>();
 		body.put("model", model);
-		body.put("response_format", Map.of("type", "json_object"));
+		if (jsonMode)
+			body.put("response_format", Map.of("type", "json_object"));
 		body.put("messages", List.of(message));
 
 		String bodyJson = mapper.writeValueAsString(body);
 
 		HttpRequest request = HttpRequest.newBuilder().uri(URI.create(apiUrl))
+				.timeout(Duration.ofSeconds(timeoutSeconds))
 				.header("Content-Type", "application/json").header("Authorization", "Bearer " + apiKey)
 				.POST(HttpRequest.BodyPublishers.ofString(bodyJson)).build();
 
-		HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+		IOException last = null;
+		for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			try {
+				HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+				int code = response.statusCode();
+				if (code == 429 || code >= 500)
+					throw new RetryableLlmException("LLM API error " + code + ": " + abbreviate(response.body()));
+				if (code != 200) // 4xx other than 429: a request problem, retrying won't help
+					throw new RuntimeException("LLM API error " + code + ": " + abbreviate(response.body()));
 
-		if (response.statusCode() != 200)
-			throw new RuntimeException("LLM API error " + response.statusCode() + ": " + response.body());
+				var root = mapper.readTree(response.body());
+				String content = root.path("choices").path(0).path("message").path("content").asText("").trim();
+				String raw = extractJson(content);
+				if (raw.isEmpty())
+					throw new RetryableLlmException("LLM returned no JSON object: " + abbreviate(content));
+				mapper.readTree(raw); // validate — a JsonProcessingException is an IOException, so it retries
 
-		var root = mapper.readTree(response.body());
-		String raw = root.path("choices").get(0).path("message").path("content").asText().trim();
-
-		// Strip markdown fences if present
-		if (raw.startsWith("```json"))
-			raw = raw.substring(7);
-		else if (raw.startsWith("```"))
-			raw = raw.substring(3);
-		if (raw.endsWith("```"))
-			raw = raw.substring(0, raw.length() - 3);
-
-		// Guard: take only the first complete JSON object if LLM returns multiple
-		if (raw.startsWith("{")) {
-			int depth = 0, end = -1;
-			for (int i = 0; i < raw.length(); i++) {
-				if (raw.charAt(i) == '{')
-					depth++;
-				else if (raw.charAt(i) == '}') {
-					depth--;
-					if (depth == 0) {
-						end = i;
-						break;
-					}
-				}
-			}
-			if (end > 0 && end < raw.length() - 1) {
-				System.out.println("⚠️  Multiple JSON objects detected — using first only");
-				raw = raw.substring(0, end + 1);
+				System.out.println("🤖 LLM Response: " + raw);
+				return raw;
+			} catch (IOException e) { // includes timeouts, malformed JSON and RetryableLlmException
+				last = e;
+				System.out.println("⚠️  LLM attempt " + attempt + "/" + MAX_ATTEMPTS + " failed: "
+						+ abbreviate(String.valueOf(e.getMessage())));
+				if (attempt < MAX_ATTEMPTS)
+					Thread.sleep(1000L * attempt * attempt);
 			}
 		}
+		throw last;
+	}
 
-		System.out.println("🤖 LLM Response: " + raw);
-		return raw;
+	/**
+	 * Extracts the first complete JSON object from model output: strips markdown
+	 * fences and any leading prose, and ignores braces inside JSON strings.
+	 * Returns "" if no object is found.
+	 */
+	static String extractJson(String content) {
+		if (content == null)
+			return "";
+		int start = content.indexOf('{');
+		if (start < 0)
+			return "";
+		int depth = 0;
+		boolean inString = false, escaped = false;
+		for (int i = start; i < content.length(); i++) {
+			char c = content.charAt(i);
+			if (inString) {
+				if (escaped)
+					escaped = false;
+				else if (c == '\\')
+					escaped = true;
+				else if (c == '"')
+					inString = false;
+				continue;
+			}
+			if (c == '"')
+				inString = true;
+			else if (c == '{')
+				depth++;
+			else if (c == '}' && --depth == 0) {
+				String json = content.substring(start, i + 1);
+				if (!content.substring(i + 1).replace("```", "").isBlank())
+					System.out.println("⚠️  Extra text after first JSON object — using first object only");
+				return json;
+			}
+		}
+		return ""; // unbalanced (truncated output)
+	}
+
+	private static String abbreviate(String s) {
+		if (s == null)
+			return "";
+		s = s.replaceAll("\\s+", " ");
+		return s.length() > 300 ? s.substring(0, 300) + "..." : s;
+	}
+
+	// ── Prompt building blocks ──────────────────────────────────────────────────
+
+	/** Ranks, caps and short-IDs the snapshot; rebuilds the short-ID map. */
+	String buildElementList(List<DomElement> elements, List<String> executionHistory) throws Exception {
+		shortIdToUid.clear();
+		List<Map<String, Object>> compactElements = new ArrayList<>();
+
+		// Rank by tag (stable sort keeps the embedding order within a tag group).
+		// Inputs are NOT demoted after a fill any more: that pushed later form fields
+		// and dialog search boxes out of the capped list.
+		List<DomElement> sorted = new ArrayList<>(elements);
+		sorted.sort((a, b) -> Integer.compare(tagScore(b.getTag()), tagScore(a.getTag())));
+
+		// Cap — small models lose focus with very long lists
+		List<DomElement> capped = sorted.size() > maxElements ? sorted.subList(0, maxElements) : sorted;
+
+		for (int i = 0; i < capped.size(); i++) {
+			DomElement e = capped.get(i);
+			String shortId = "E" + (i + 1);
+			shortIdToUid.put(shortId, e.getUid());
+
+			String label = bestLabel(e);
+			if (label.isBlank())
+				continue;
+
+			Map<String, Object> compact = new LinkedHashMap<>();
+			compact.put("id", shortId);
+			compact.put("tag", e.getTag() != null ? e.getTag() : "");
+			compact.put("label", label);
+			if (e.getPlaceholder() != null && !e.getPlaceholder().isBlank())
+				compact.put("placeholder", e.getPlaceholder());
+			if (e.getValue() != null && !e.getValue().isBlank() && !e.getValue().equals(label))
+				compact.put("value", e.getValue()); // current field content
+			if (e.getHref() != null && !e.getHref().isBlank())
+				compact.put("href", e.getHref().length() > 70 ? e.getHref().substring(0, 70) + "..." : e.getHref());
+			if (e.isSelected())
+				compact.put("selected", true);
+			compactElements.add(compact);
+		}
+		return mapper.writeValueAsString(compactElements);
+	}
+
+	/** Planner view of the page: labels only, no IDs (the planner never targets elements). */
+	private String labelsOnly(List<DomElement> elements) {
+		if (elements == null || elements.isEmpty())
+			return "None";
+		List<String> labels = new ArrayList<>();
+		for (DomElement e : elements) {
+			String label = bestLabel(e);
+			if (!label.isBlank())
+				labels.add(e.getTag() + ": " + label + (e.isSelected() ? " [selected]" : ""));
+			if (labels.size() >= 30)
+				break;
+		}
+		return String.join("; ", labels);
+	}
+
+	private String recentHistory(List<String> history) {
+		if (history == null || history.isEmpty())
+			return "None";
+		List<String> recent = history.size() > HISTORY_WINDOW ? history.subList(history.size() - HISTORY_WINDOW, history.size())
+				: history;
+		return String.join(" → ", recent);
 	}
 
 	// ── Prompts ─────────────────────────────────────────────────────────────────
 
-	private String buildPlannerPrompt(String goal) {
+	private String buildPlannerPrompt(String goal, String currentUrl, String pageState, String elementLabels,
+			String historyStr, String failureReason) {
+		String context;
+		if (failureReason == null) {
+			context = "The browser is empty. Choose the best starting URL.";
+		} else {
+			context = """
+					This is a REPLAN: the previous plan failed or got stuck.
+					REASON: %s
+					CURRENT URL: %s
+					PAGE STATE:
+					%s
+					VISIBLE ELEMENTS: %s
+					HISTORY (oldest → newest): %s
+
+					Build a new plan that starts from the CURRENT page. Do not repeat steps that are already done.
+					Do not repeat an approach that already failed — try a different element, path or site.
+					Elements marked [selected] are already selected — do not plan steps for them.
+					If the goal asks for an option the site does not offer, use the closest available option
+					that keeps the goal's intent and state this in the instruction.
+					"""
+					.formatted(failureReason, currentUrl, pageState, elementLabels, historyStr);
+		}
+
 		return """
-				You are an expert web automation planner. Create a clear, minimal, step-by-step plan to achieve the user's goal.
+				You are an expert web automation PLANNER. An executor model will carry out your plan one step at a time in a real browser.
 
 				GOAL: "%s"
 
+				%s
 				Rules:
 				- Each step must be exactly one browser action (click, type/fill, press key, select, etc.).
 				- Be specific about which field or button to interact with.
@@ -264,54 +421,78 @@ public class LlmClient {
 				- For product pages: clearly say "Click the Add to Cart button" or "Click the Buy Now button".
 				- For forms with multiple similar fields (From/To, Group/Artifact, etc.): be very explicit.
 				- For adding multiple items (dependencies, products, etc.): treat each addition as separate steps.
+				- Typing into a search box submits it automatically; do not add a separate "press Enter" step after it.
+				- Typing focuses the field itself: never add a separate "click the input/search box" step before typing.
+				- Before a final action (Generate, Download, Submit, Buy, Book), add no step that changes already-made choices.
 				- Avoid vague steps like "Wait for page to load". Instead, move directly to the next useful action.
+				- For every step give "expected_outcome": short, observable evidence on the page that the step worked
+				  (URL/page change, visible text, field value, item in cart, download started).
 				- Maximum 12 steps.
 				- End when the goal is achieved (item in cart, video playing, file downloaded, form submitted, etc.).
+				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
 
 				Output ONLY valid JSON:
 				{
 				  "url": "https://starting-url.com",
-				  "plan": [
-				    "step 1",
-				    "step 2"
+				  "steps": [
+				    {"instruction": "step 1", "expected_outcome": "what is visible when step 1 worked"},
+				    {"instruction": "step 2", "expected_outcome": "..."}
 				  ]
 				}
 				"""
-				.formatted(goal);
+				.formatted(goal, context);
 	}
 
-	private String buildExecutorPrompt(String goal, String currentUrl, String currentStep, String historyStr,
-			String elemJson) {
+	private String buildExecutorPrompt(String goal, String currentUrl, String currentStep, String expectedOutcome,
+			String pageState, String lastResult, String historyStr, String elemJson) {
 		return """
 				You are a precise web automation executor.
 
 				OVERALL GOAL: %s
 				CURRENT PLAN STEP: %s
+				EXPECTED OUTCOME OF THIS STEP: %s
 
 				Current URL: %s
+				PAGE STATE:
+				%s
+
+				RESULT OF YOUR LAST ACTION: %s
 				Recent history: %s
 
 				Available elements:
 				%s
 
 				Strict rules:
-				1. Do exactly ONE action that best completes the CURRENT PLAN STEP.
-				2. Prefer the most specific matching element.
-				3. Important distinctions:
+				1. First compare PAGE STATE and the elements with the EXPECTED OUTCOME. Elements marked "selected": true
+				   are currently selected/checked. If the step is already achieved (e.g. the wanted option is selected,
+				   the field already has the value), return {"action":"none","step_status":"already_done"} without acting.
+				2. Otherwise do exactly ONE action that best advances the CURRENT PLAN STEP.
+				3. Prefer the most specific matching element. Important distinctions:
 				- Search box = the main text input for typing (NOT the microphone/voice button)
 				- Add to Cart / Buy Now = the primary purchase button (NOT format options like Hardcover, Paperback, Size, Color)
 				- From / To / Origin / Destination fields must not be mixed up
-				4. Use "fill" when the step requires typing text.
-				5. Use "click" when the step requires selecting or pressing a button.
-				6. Never repeat the exact same action that already appears in the recent history.
-				7. Only return "complete" when the final goal is clearly achieved and visible.
+				4. Use "fill" when the step requires typing text. Use "click" when the step requires selecting or pressing a button.
+				5. If your last action had no visible effect, check whether the step is already achieved (rule 1).
+				   Never pick an element that contradicts the GOAL just to try something different
+				   (e.g. do not choose "Groovy" when the goal asks for "Kotlin").
+				6. If the step is impossible on this page (element missing, requested option/value not offered,
+				   wrong page, unexpected dialog you cannot handle), return
+				   {"action":"replan","step_status":"blocked","reasoning":"why, and which options ARE available"}.
+				7. Only return "complete" when PAGE STATE clearly shows the OVERALL GOAL is achieved.
+				8. Before a final action (Generate, Download, Submit, Buy, Book, Pay), check that EVERY requirement of the
+				   OVERALL GOAL is visible on the page (values, selections, added items). If something is missing,
+				   return replan with what is missing instead of doing the final action.
+				9. To type into a field use "fill" directly — it focuses the field; do not click the field first.
 
-				Allowed actions: click | fill | press | navigate | complete
+				step_status: "final" if this action should finish the step, "in_progress" if the step needs more actions
+				after this one, "already_done" or "blocked" as described above.
+
+				Allowed actions: click | fill | press | navigate | none | replan | complete
 
 				Return ONLY valid JSON:
-				{"action":"click","uid":"E7","value":""}
+				{"action":"click","uid":"E7","value":"","step_status":"final","reasoning":"one short sentence"}
 				"""
-				.formatted(goal, currentStep, currentUrl, historyStr, elemJson);
+				.formatted(goal, currentStep, expectedOutcome, currentUrl, pageState, lastResult, historyStr, elemJson);
 	}
 
 	// ── Helpers ─────────────────────────────────────────────────────────────────
@@ -322,12 +503,9 @@ public class LlmClient {
 	 * the URL's domain.
 	 */
 	private boolean urlMatchesGoal(String url, String goal) {
-//		if (url == null || url.isBlank())
-//			return false;
 		// Extract domain from URL
 		String domain = url.toLowerCase().replaceAll("https?://", "").replaceAll("www\\.", "").replaceAll("/.*", "");
 
-		
 		// Stopwords to ignore when matching
 		java.util.Set<String> stopwords = java.util.Set.of("the", "from", "download", "install", "open", "play", "find",
 				"get", "official", "website", "site", "page", "best", "full", "movie", "song", "video", "game", "file",
@@ -346,13 +524,13 @@ public class LlmClient {
 		return false;
 	}
 
-	private int tagScore(String tag, boolean alreadyFilled) {
+	private int tagScore(String tag) {
 		if (tag == null)
 			return 0;
 		return switch (tag.toLowerCase()) {
-		case "input", "textarea" -> alreadyFilled ? 20 : 100;
-		case "button" -> alreadyFilled ? 90 : 80;
-		case "a" -> alreadyFilled ? 85 : 50;
+		case "input", "textarea" -> 100;
+		case "button" -> 80;
+		case "a" -> 50;
 		case "select" -> 60;
 		default -> 10;
 		};

@@ -72,7 +72,25 @@ public class SnapshotEngine {
                                rect.left   < vpW + 300;
                     }
 
+                    // Text of the <label> / aria-labelledby tied to a form control ("Group", "Artifact")
+                    function fieldLabel(el) {
+                        try {
+                            if (el.labels && el.labels.length) return safeTrim(el.labels[0].innerText);
+                            const ids = el.getAttribute('aria-labelledby');
+                            if (ids) return ids.split(/\\s+/)
+                                .map(id => document.getElementById(id)).filter(Boolean)
+                                .map(n => safeTrim(n.innerText)).join(' ');
+                        } catch (e) {}
+                        return '';
+                    }
+
                     function extractLabel(el) {
+                        const tag = el.tagName.toLowerCase();
+                        // Form controls: their label says what they are; their value goes in "value"
+                        if (['input','textarea','select'].includes(tag)) {
+                            const fl = fieldLabel(el);
+                            if (fl) return truncate(fl, 80);
+                        }
                         const text = safeTrim(el.innerText)                     ||
                             safeTrim(el.getAttribute('aria-label'))             ||
                             safeTrim(el.placeholder)                            ||
@@ -80,6 +98,18 @@ public class SnapshotEngine {
                             safeTrim(el.value)                                  ||
                             '';
                         return truncate(text, 80);
+                    }
+
+                    // Selected/checked state, incl. custom widgets that only toggle a class
+                    function isSelected(el) {
+                        if (el.checked || el.selected) return true;
+                        if (el.control && el.control.checked) return true;   // <label for=...>
+                        for (const a of ['aria-checked','aria-selected','aria-pressed','aria-current']) {
+                            const v = el.getAttribute(a);
+                            if (v && v !== 'false') return true;
+                        }
+                        const cls = el.getAttribute('class') || '';
+                        return /(^|[\\s_-])(selected|checked|active|is-active)([\\s_-]|$)/i.test(cls);
                     }
 
                     function shouldCapture(el) {
@@ -142,6 +172,7 @@ public class SnapshotEngine {
                             ariaLabel:   truncate(safeTrim(el.getAttribute('aria-label')), 40),
                             value:       truncate(safeTrim(el.value), 40),
                             enabled:     !el.disabled && !el.getAttribute('disabled'),
+                            selected:    isSelected(el),
                             href:        href
                         });
 
@@ -194,6 +225,104 @@ public class SnapshotEngine {
 
         } catch (Exception e) {
             throw new RuntimeException("SnapshotEngine failed", e);
+        }
+    }
+
+    // ── Page state (for planner/executor context) ─────────────────────────────
+
+    private static final int PAGE_TEXT_LIMIT = 1500;
+
+    /**
+     * Cheap, deterministic summary of what the page currently shows:
+     * title, top headings and the start of the rendered text. Lets the models
+     * verify outcomes ("item added to cart", "results for ...") instead of guessing.
+     */
+    public String capturePageState(Page page) {
+        try {
+            String json = (String) page.evaluate("""
+                (() => {
+                    const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                    const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
+                        .map(h => clean(h.innerText)).filter(Boolean).slice(0, 8);
+                    const dialog = document.querySelector('[role="dialog"],[role="alertdialog"],dialog[open]');
+                    return JSON.stringify({
+                        title: document.title || '',
+                        headings: headings,
+                        dialog: dialog ? clean(dialog.innerText).substring(0, 300) : '',
+                        text: document.body ? clean(document.body.innerText) : ''
+                    });
+                })()
+            """);
+            var node = mapper.readTree(json);
+            String text = node.path("text").asText("");
+            if (text.length() > PAGE_TEXT_LIMIT) text = text.substring(0, PAGE_TEXT_LIMIT) + "...";
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("Title: ").append(node.path("title").asText("")).append('\n');
+            List<String> headings = new ArrayList<>();
+            node.path("headings").forEach(h -> headings.add(h.asText()));
+            if (!headings.isEmpty()) sb.append("Headings: ").append(String.join(" | ", headings)).append('\n');
+            String dialog = node.path("dialog").asText("");
+            if (!dialog.isBlank()) sb.append("Open dialog: ").append(dialog).append('\n');
+            sb.append("Visible text: ").append(text);
+            return sb.toString();
+        } catch (Exception e) {
+            return "Title: (unavailable — page may still be loading)";
+        }
+    }
+
+    /**
+     * Starts counting DOM mutations (attributes incl. class, child nodes, text).
+     * Call right before an action, then {@link #hasChangedSinceTracking}.
+     * A MutationObserver catches class-only changes (custom radio buttons, tabs)
+     * that a text/URL fingerprint misses.
+     */
+    public void startChangeTracking(Page page) {
+        try {
+            page.evaluate("""
+                (() => {
+                    if (window.__aetherObserver) window.__aetherObserver.disconnect();
+                    window.__aetherMutations = 0;
+                    window.__aetherObserver = new MutationObserver(list => {
+                        for (const m of list) {
+                            if (m.type === 'attributes' && m.attributeName === 'data-aether-id') continue;
+                            window.__aetherMutations++;
+                        }
+                    });
+                    window.__aetherObserver.observe(document,
+                        { subtree: true, childList: true, attributes: true, characterData: true });
+                })()
+            """);
+        } catch (Exception ignored) {
+            // Page mid-navigation: hasChangedSinceTracking will report a change.
+        }
+    }
+
+    /** True if the URL changed, the document was replaced, or the DOM mutated. Never throws. */
+    public boolean hasChangedSinceTracking(Page page, String urlBefore) {
+        try {
+            if (!page.url().equals(urlBefore)) return true;
+            Object n = page.evaluate(
+                "() => (typeof window.__aetherMutations === 'number') ? window.__aetherMutations : -1");
+            return ((Number) n).intValue() != 0; // -1: new document (navigation)
+        } catch (Exception e) {
+            return true; // navigation in progress
+        }
+    }
+
+    /** Login / CAPTCHA / verification wall that a human should handle. */
+    public boolean isAuthWall(Page page) {
+        try {
+            String url = page.url().toLowerCase().split("[?#]")[0]; // ignore query (search terms)
+            if (url.matches(".*(signin|sign-in|/login|captcha|/challenge|/verify).*")) return true;
+            Object hasPassword = page.evaluate("""
+                (() => Array.from(document.querySelectorAll('input[type="password"]'))
+                    .some(el => { const r = el.getBoundingClientRect();
+                                  return r.width > 0 && r.height > 0; }))()
+            """);
+            return Boolean.TRUE.equals(hasPassword);
+        } catch (Exception e) {
+            return false;
         }
     }
 
