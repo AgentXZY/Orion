@@ -4,12 +4,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.web_auto.self_test.model.DomElement;
+import com.web_auto.self_test.model.RunMetrics.Stage;
+import com.web_auto.self_test.model.RunMetrics.StepMetrics;
 
 /**
  * SnapshotEngine v2 — two critical fixes:
@@ -34,14 +37,25 @@ public class SnapshotEngine {
     /** Vision elements closer than this (px) to a DOM element are duplicates of it. */
     static final double VISION_DEDUP_PX = 25;
 
+    /**
+     * Mirage vision runs only when the DOM capture finds fewer elements than this
+     * (unhydrated pages, canvas apps, custom players). &lt;= 0 forces vision every step.
+     */
+    @Value("${aether.vision.dom-threshold:15}")
+    private int visionDomThreshold = 15;
+
     public SnapshotEngine(EmbeddingClient embeddingClient, VisionClient visionClient) {
         this.embeddingClient = embeddingClient;
         this.visionClient = visionClient;
     }
 
-    /** @param query text to rank elements against: the goal plus the current plan step */
-    public List<DomElement> captureInteractiveElements(Page page, String query) {
+    /**
+     * @param query   text to rank elements against: the goal plus the current plan step
+     * @param metrics step timing to record DOM / Vision / Embedding into; may be null
+     */
+    public List<DomElement> captureInteractiveElements(Page page, String query, StepMetrics metrics) {
         try {
+            long domStart = System.nanoTime();
             String json = (String) page.evaluate("""
                 (() => {
                     const allElements = [];
@@ -298,6 +312,7 @@ public class SnapshotEngine {
                     });
                 })()
             """);
+            record(metrics, Stage.DOM, domStart);
 
             var root = mapper.readTree(json);
             List<DomElement> elements = mapper.readValue(
@@ -306,11 +321,21 @@ public class SnapshotEngine {
             );
 
             int domCount = elements.size();
-            List<DomElement> vision = detectVisionElements(page,
-                root.path("viewportWidth").asInt(0), root.path("viewportHeight").asInt(0));
-            elements = mergeVisionElements(elements, vision, VISION_DEDUP_PX);
+            if (visionClient.isEnabled()) {
+                if (shouldRunVision(domCount, visionDomThreshold)) {
+                    long visionStart = System.nanoTime();
+                    List<DomElement> vision = detectVisionElements(page,
+                        root.path("viewportWidth").asInt(0), root.path("viewportHeight").asInt(0));
+                    record(metrics, Stage.VISION, visionStart);
+                    elements = mergeVisionElements(elements, vision, VISION_DEDUP_PX);
+                } else {
+                    System.out.println("⚡ Skipping Mirage vision (DOM already found " + domCount + " elements)");
+                }
+            }
 
+            long embedStart = System.nanoTime();
             List<DomElement> ranked = rankByRelevance(elements, query);
+            record(metrics, Stage.EMBEDDING, embedStart);
             System.out.println("📸 Captured " + domCount + " elements (+" + (elements.size() - domCount)
                 + " vision), embedding-ranked top " + ranked.size());
             return ranked;
@@ -320,7 +345,16 @@ public class SnapshotEngine {
         }
     }
 
+    private static void record(StepMetrics metrics, Stage stage, long startNanos) {
+        if (metrics != null) metrics.addSince(stage, startNanos);
+    }
+
     // ── Mirage vision (hybrid DOM + vision) ───────────────────────────────────
+
+    /** Vision only when the DOM found few elements, or always when threshold &lt;= 0. */
+    static boolean shouldRunVision(int domCount, int threshold) {
+        return threshold <= 0 || domCount < threshold;
+    }
 
     /** Screenshot of the viewport → Mirage elements. Empty if disabled or anything fails. */
     private List<DomElement> detectVisionElements(Page page, int viewportWidth, int viewportHeight) {

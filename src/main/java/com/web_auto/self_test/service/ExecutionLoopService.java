@@ -17,6 +17,9 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.web_auto.self_test.model.AgentAction;
 import com.web_auto.self_test.model.DomElement;
+import com.web_auto.self_test.model.RunMetrics;
+import com.web_auto.self_test.model.RunMetrics.Stage;
+import com.web_auto.self_test.model.RunMetrics.StepMetrics;
 
 @Service
 public class ExecutionLoopService {
@@ -79,6 +82,7 @@ public class ExecutionLoopService {
     }
 
     public void runAutomation(String goal) {
+        RunMetrics metrics = new RunMetrics(); // end-to-end latency telemetry
         System.out.println("🚀 Starting automation for goal: " + goal);
 
         // Reset planner state so each run starts fresh
@@ -131,7 +135,10 @@ public class ExecutionLoopService {
 
             // ── Bootstrap: planner picks the start URL and the initial plan ──
             // (no snapshot/embedding of about:blank)
+            long plannerStart = System.nanoTime();
             String startUrl = llmClient.plan(goal, "", "", List.of(), executionHistory, null);
+            metrics.recordPlanner(plannerStart, System.nanoTime());
+            System.out.println("⏱️ Initial planner: " + metrics.getPlannerMs() + "ms");
             page.navigate(startUrl);
             executionHistory.add("navigate: " + startUrl);
             String lastResult = "Navigated to " + startUrl;
@@ -145,6 +152,10 @@ public class ExecutionLoopService {
             String lastActionKey       = "";     // last effective action, for the repeated-fill guard
 
             for (int step = 1; step <= maxSteps; step++) {
+
+                // Timing: close and print the previous step, open this one
+                printStepTiming(metrics.endStep());
+                StepMetrics stepMetrics = metrics.startStep(step);
 
                 // Stop immediately if a file was downloaded
                 if (downloadComplete[0]) {
@@ -186,7 +197,7 @@ public class ExecutionLoopService {
                 try {
                     // Rank elements against what we are doing now, not just the overall goal
                     elements = snapshotEngine.captureInteractiveElements(page,
-                        goal + " | " + llmClient.getCurrentPlanStep());
+                        goal + " | " + llmClient.getCurrentPlanStep(), stepMetrics);
                 } catch (Exception snapEx) {
                     if (downloadComplete[0]) { System.out.println("🎯 Download done — stopping."); break; }
                     System.out.println("⚠️  Snapshot failed, retrying...");
@@ -203,6 +214,7 @@ public class ExecutionLoopService {
                     if (replans < maxReplans) {
                         replans++;
                         System.out.println("🔁 Replanning (" + replans + "/" + maxReplans + "): " + replanReason);
+                        long replanStart = System.nanoTime();
                         try {
                             String url = llmClient.plan(goal, currentUrl, pageState, elements,
                                 executionHistory, replanReason);
@@ -219,6 +231,8 @@ public class ExecutionLoopService {
                             lastResult = "Replanned on the current page";
                         } catch (Exception e) {
                             System.err.println("⚠️  Replan failed: " + e.getMessage());
+                        } finally {
+                            recordLlmStage(metrics, stepMetrics, Stage.REPLAN, replanStart);
                         }
                     } else {
                         System.out.println("⚠️  Max replans reached — continuing with the current plan.");
@@ -229,10 +243,13 @@ public class ExecutionLoopService {
 
                 // ── Executor ────────────────────────────────────────────────
                 AgentAction action;
+                long executorStart = System.nanoTime();
                 try {
                     action = llmClient.getNextAction(goal, currentUrl, pageState, elements,
                         executionHistory, lastResult);
+                    recordLlmStage(metrics, stepMetrics, Stage.EXECUTOR_LLM, executorStart);
                 } catch (Exception e) {
+                    recordLlmStage(metrics, stepMetrics, Stage.EXECUTOR_LLM, executorStart); // before the retry wait
                     String msg = shortMessage(e);
                     System.err.println("⚠️  Executor LLM call failed: " + msg);
                     lastResult = "LLM error: " + msg;
@@ -247,6 +264,7 @@ public class ExecutionLoopService {
                     + " value=" + action.getValue() + " status=" + status);
 
                 if ("complete".equals(act)) {
+                    stepMetrics.markFinalVerification();
                     System.out.println("🎯 Task complete in " + step + " steps!");
                     break;
                 }
@@ -333,6 +351,7 @@ public class ExecutionLoopService {
                     continue;
                 }
 
+                long actionStart = System.nanoTime();
                 try {
                     String urlBefore = page.url();
                     snapshotEngine.startChangeTracking(page);
@@ -401,15 +420,35 @@ public class ExecutionLoopService {
                     executionHistory.add("FAILED: " + act + " — " + msg);
                     lastResult = "FAILED: " + act + " — " + msg;
                     consecutiveFailures++;
+                } finally {
+                    stepMetrics.addSince(Stage.ACTION, actionStart);
                 }
             }
 
+            printStepTiming(metrics.endStep()); // last step, before browser shutdown
             context.close();
 
         } catch (Exception e) {
             System.err.println("❌ Loop failed: " + e.getMessage());
             e.printStackTrace();
+        } finally {
+            printStepTiming(metrics.endStep()); // step left open by an exception
+            metrics.finish();
+            System.out.println(metrics.formatSummary());
         }
+    }
+
+    // ── Latency telemetry ────────────────────────────────────────────────────
+
+    private static void printStepTiming(StepMetrics finished) {
+        if (finished != null) System.out.println(finished.formatLine());
+    }
+
+    /** Records an LLM call into the step's stage and the run's first-to-last LLM span. */
+    private static void recordLlmStage(RunMetrics metrics, StepMetrics step, Stage stage, long startNanos) {
+        long end = System.nanoTime();
+        step.add(stage, end - startNanos);
+        metrics.recordLlmCall(startNanos, end);
     }
 
     // ── Verification / recovery decisions (pure, unit-tested) ───────────────

@@ -50,6 +50,15 @@ class SnapshotEngineTest {
 		assertEquals(List.of(dom, noCenter, far), merged);
 	}
 
+	@Test
+	void visionRunsOnlyForSparseDomOrWhenForced() {
+		assertEquals(true, SnapshotEngine.shouldRunVision(14, 15));
+		assertEquals(false, SnapshotEngine.shouldRunVision(15, 15));
+		assertEquals(false, SnapshotEngine.shouldRunVision(120, 15));
+		assertEquals(true, SnapshotEngine.shouldRunVision(120, 0));  // forced
+		assertEquals(true, SnapshotEngine.shouldRunVision(120, -1)); // forced
+	}
+
 	private static DomElement centered(DomElement e, double x, double y) {
 		e.setCenterX(x);
 		e.setCenterY(y);

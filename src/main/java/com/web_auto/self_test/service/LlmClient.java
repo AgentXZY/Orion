@@ -449,6 +449,8 @@ public class LlmClient {
 				  buy/book/pay, end the plan at the results or review page (e.g. flight search results, cart).
 				  If it does, the last step is clicking the final button; the user will be asked to confirm it.
 				- End when the goal is achieved (item in cart, video playing, file downloaded, form submitted, etc.).
+				- Include EVERY step needed to reach the final goal (e.g., if the goal is to play a video or open a product,
+				  include clicking the search result as an explicit step—do not stop the plan at typing the search query).
 				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
 				- Never guess a brand's .com URL if unsure (e.g., IndiGo Airlines is https://www.goindigo.in, not indigo.com).
 				  When unsure of the exact official domain, start at https://www.google.com and search for it.
