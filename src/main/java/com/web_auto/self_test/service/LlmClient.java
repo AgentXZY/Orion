@@ -64,10 +64,11 @@ public class LlmClient {
 
 	/**
 	 * Reasoning effort sent with executor calls (per-step click/fill: keep them fast).
+	 * "none" disables reasoning tokens on OpenRouter; "minimal"/"low"/... pass through as-is.
 	 * The planner keeps the provider default. Blank = don't send the field.
 	 */
-	@Value("${aether.llm.executor-reasoning-effort:low}")
-	private String executorReasoningEffort = "low";
+	@Value("${aether.llm.executor-reasoning-effort:none}")
+	private String executorReasoningEffort = "none";
 
 	@Value("${aether.llm.timeout-seconds:60}")
 	private int timeoutSeconds;
@@ -522,9 +523,14 @@ public class LlmClient {
 				    confirmation; the system will ask them.
 				16. Elements with "source": "vision" were detected visually from a screenshot (no DOM node). Use them
 				    only with click or fill, and prefer a regular element with the same label when one is listed.
+				17. If the current page ALREADY visibly displays the exact item, link, or outcome needed for the OVERALL GOAL
+				    (even before earlier search/navigation steps run), interact with it directly or mark intermediate steps
+				    'already_done' instead of taking a redundant detour.
 
-				step_status: "final" if this action should finish the step, "in_progress" if the step needs more actions
-				after this one, "already_done" or "blocked" as described above.
+				step_status: Set step_status to 'final' whenever your action completes the CURRENT PLAN STEP (such as typing
+				into a search box that auto-submits, or clicking a link/button that opens the next page). Only use
+				'in_progress' when more actions are required on the SAME step. Use "already_done" or "blocked" as
+				described above.
 
 				Allowed actions: click | fill | select | press | scroll | navigate | none | replan | complete
 

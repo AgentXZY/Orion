@@ -50,6 +50,10 @@ public class ExecutionLoopService {
     @Value("${aether.agent.human-wait-seconds:180}")
     private int humanWaitSeconds;
 
+    /** Grace wait after planner navigations so SPAs finish hydrating before the snapshot. */
+    @Value("${aether.agent.navigation-settle-ms:800}")
+    private int navigationSettleMs;
+
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
                                 LlmClient llmClient
@@ -140,6 +144,7 @@ public class ExecutionLoopService {
             metrics.recordPlanner(plannerStart, System.nanoTime());
             System.out.println("⏱️ Initial planner: " + metrics.getPlannerMs() + "ms");
             page.navigate(startUrl);
+            settleAfterNavigation(page);
             executionHistory.add("navigate: " + startUrl);
             String lastResult = "Navigated to " + startUrl;
 
@@ -224,6 +229,7 @@ public class ExecutionLoopService {
                             lastClickedUid = "";
                             if (!url.isBlank() && !url.equals(currentUrl)) {
                                 page.navigate(url);
+                                settleAfterNavigation(page);
                                 executionHistory.add("navigate: " + url);
                                 lastResult = "Replanned and navigated to " + url;
                                 continue; // fresh snapshot of the new page
@@ -391,9 +397,17 @@ public class ExecutionLoopService {
                             if (!suggestions.isEmpty())
                                 System.out.println("💡 Suggestions: " + suggestions);
                         }
-                        // Advance only when the executor said this action finishes the step
-                        // (scrolling only prepares the real action — it never finishes a step)
-                        if (AgentAction.STATUS_FINAL.equals(status) && !"scroll".equals(act)) {
+                        // Advance when the executor said this action finishes the step, or when an
+                        // auto-submitting fill / a click navigated (the step is evidently done even
+                        // if the executor said "in_progress" — prevents plan-step drift)
+                        DomElement target = findElement(action.getUid(), elements);
+                        boolean autoSubmitFill = "fill".equals(act)
+                            && (isSearchInput(action.getUid(), elements) || isVisionElement(target));
+                        boolean navigated = activePage[0] != page || !page.url().equals(urlBefore);
+                        if (shouldAdvanceStep(act, status, autoSubmitFill, navigated)) {
+                            if (!AgentAction.STATUS_FINAL.equals(status))
+                                System.out.println("⏭️  Page navigated after " + act
+                                    + " — advancing the plan (executor said " + status + ")");
                             llmClient.advancePlanStep();
                         }
                     } else {
@@ -438,6 +452,11 @@ public class ExecutionLoopService {
         }
     }
 
+    /** Universal SPA hydration grace wait after a planner-driven navigation. */
+    private void settleAfterNavigation(Page page) {
+        if (navigationSettleMs > 0) page.waitForTimeout(navigationSettleMs);
+    }
+
     // ── Latency telemetry ────────────────────────────────────────────────────
 
     private static void printStepTiming(StepMetrics finished) {
@@ -466,6 +485,18 @@ public class ExecutionLoopService {
             case "click" -> pageChanged || targetIsField;
             default -> true;
         };
+    }
+
+    /**
+     * Whether an EFFECTIVE action completes the current plan step.
+     * "final" always does (except scroll, which only prepares the real action).
+     * A click or an auto-submitting fill (search input / vision fill + Enter) that
+     * navigated also does, even when the executor said "in_progress".
+     */
+    static boolean shouldAdvanceStep(String act, String status, boolean autoSubmitFill, boolean navigated) {
+        if ("scroll".equals(act)) return false;
+        if (AgentAction.STATUS_FINAL.equals(status)) return true;
+        return navigated && ("click".equals(act) || autoSubmitFill);
     }
 
     private static final java.util.regex.Pattern SENSITIVE = java.util.regex.Pattern.compile(

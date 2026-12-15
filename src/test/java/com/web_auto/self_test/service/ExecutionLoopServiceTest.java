@@ -93,6 +93,23 @@ class ExecutionLoopServiceTest {
 	}
 
 	@Test
+	void planAdvancesOnFinalOrOnNavigationAfterClickOrAutoSubmitFill() {
+		// executor said final
+		assertTrue(ExecutionLoopService.shouldAdvanceStep("click", "final", false, false));
+		assertTrue(ExecutionLoopService.shouldAdvanceStep("fill", "final", false, false));
+		// in_progress, but the page navigated → step evidently done
+		assertTrue(ExecutionLoopService.shouldAdvanceStep("click", "in_progress", false, true));
+		assertTrue(ExecutionLoopService.shouldAdvanceStep("fill", "in_progress", true, true));
+		// in_progress without navigation, or a non-submitting fill → stay on the step
+		assertFalse(ExecutionLoopService.shouldAdvanceStep("click", "in_progress", false, false));
+		assertFalse(ExecutionLoopService.shouldAdvanceStep("fill", "in_progress", false, true));
+		assertFalse(ExecutionLoopService.shouldAdvanceStep("fill", "in_progress", true, false));
+		assertFalse(ExecutionLoopService.shouldAdvanceStep("press", "in_progress", false, true));
+		// scroll never finishes a step
+		assertFalse(ExecutionLoopService.shouldAdvanceStep("scroll", "final", false, true));
+	}
+
+	@Test
 	void scrollThatDidNotMoveIsIneffective() {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));
