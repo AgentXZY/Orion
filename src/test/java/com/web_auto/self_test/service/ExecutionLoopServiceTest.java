@@ -76,6 +76,23 @@ class ExecutionLoopServiceTest {
 	}
 
 	@Test
+	void visionElementsAreRecognisedByUidPrefixOrSource() {
+		var byUid = new com.web_auto.self_test.model.DomElement();
+		byUid.setUid("vision-123");
+		assertTrue(ExecutionLoopService.isVisionElement(byUid));
+
+		var bySource = new com.web_auto.self_test.model.DomElement();
+		bySource.setUid("abc");
+		bySource.setSource("mirage");
+		assertTrue(ExecutionLoopService.isVisionElement(bySource));
+
+		var dom = new com.web_auto.self_test.model.DomElement();
+		dom.setUid("abc");
+		assertFalse(ExecutionLoopService.isVisionElement(dom)); // source defaults to "dom"
+		assertFalse(ExecutionLoopService.isVisionElement(null));
+	}
+
+	@Test
 	void scrollThatDidNotMoveIsIneffective() {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));

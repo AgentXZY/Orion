@@ -56,11 +56,16 @@ public class ExecutionLoopService {
         this.llmClient       = llmClient;
     }
 
-    private boolean isFillable(String uid, List<DomElement> elements) {
+    /**
+     * @param act the requested action: a vision element counts as fillable only for
+     *            "fill" (so a vision click still needs a real page change to be effective)
+     */
+    private boolean isFillable(String uid, List<DomElement> elements, String act) {
         return elements.stream()
             .filter(e -> uid != null && uid.equals(e.getUid()))
             .findFirst()
             .map(e -> {
+                if (isVisionElement(e)) return "fill".equals(act);
                 String tag  = e.getTag()  == null ? "" : e.getTag().toLowerCase();
                 String role = e.getRole() == null ? "" : e.getRole().toLowerCase();
                 String type = e.getType() == null ? "" : e.getType().toLowerCase();
@@ -295,7 +300,7 @@ public class ExecutionLoopService {
                     continue;
                 }
 
-                if ("fill".equals(act) && !isFillable(action.getUid(), elements)) {
+                if ("fill".equals(act) && !isFillable(action.getUid(), elements, act)) {
                     String msg = "REJECTED: '" + resolveLabel(elements, action.getUid())
                         + "' is not a text field; pick the input or click it first";
                     System.out.println("🚫 " + msg);
@@ -349,7 +354,7 @@ public class ExecutionLoopService {
                     );
 
                     boolean effective = isEffective(act, pageChanged, verifyNote,
-                        isFillable(action.getUid(), elements));
+                        isFillable(action.getUid(), elements, act));
                     if (effective) {
                         consecutiveFailures = 0;
                         executionHistory.add(historyEntry);
@@ -359,7 +364,9 @@ public class ExecutionLoopService {
                         lastActionKey = actionKey(act, action.getUid(), action.getValue());
 
                         // After typing: tell the executor what the field's suggestion list shows
-                        if ("fill".equals(act) && !isSearchInput(action.getUid(), elements)) {
+                        // (not for vision fills: Enter was already pressed)
+                        if ("fill".equals(act) && !isSearchInput(action.getUid(), elements)
+                                && !isVisionElement(findElement(action.getUid(), elements))) {
                             List<String> suggestions = snapshotEngine.visibleSuggestions(page);
                             lastResult += suggestionHint(suggestions);
                             if (!suggestions.isEmpty())
@@ -483,6 +490,10 @@ public class ExecutionLoopService {
     /** Executes the action; returns a verification problem description, or "" if none. */
     private String executeAction(Page page, AgentAction action, String act,
                                  List<DomElement> elements) {
+        DomElement target = findElement(action.getUid(), elements);
+        if (isVisionElement(target) && !"navigate".equals(act))
+            return executeVisionAction(page, action, act, target);
+
         switch (act) {
 
             case "navigate" -> {
@@ -557,6 +568,72 @@ public class ExecutionLoopService {
             default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
         }
         return "";
+    }
+
+    /**
+     * Coordinate-based execution for Mirage (vision-detected) elements: they have no
+     * DOM node, so LocatorResolver cannot target them. Returns a verification problem or "".
+     */
+    private String executeVisionAction(Page page, AgentAction action, String act, DomElement el) {
+        if (el.getCenterX() == null || el.getCenterY() == null)
+            return "vision element has no coordinates";
+        double x = el.getCenterX(), y = el.getCenterY();
+        System.out.println("👁️  Vision " + act + " at (" + Math.round(x) + ", " + Math.round(y) + ")");
+
+        switch (act) {
+            case "click" -> page.mouse().click(x, y);
+
+            case "fill" -> {
+                String value = action.getValue() == null ? "" : action.getValue();
+                page.mouse().click(x, y);
+                page.waitForTimeout(200);
+                page.keyboard().press("Control+a");
+                page.waitForTimeout(100);
+                page.keyboard().press("Delete");
+                page.waitForTimeout(100);
+                page.keyboard().type(value, new com.microsoft.playwright.Keyboard.TypeOptions()
+                    .setDelay(ThreadLocalRandom.current().nextInt(40, 110)));
+                String note = verifyFocusedField(page, value); // before Enter, which may navigate
+                page.waitForTimeout(200);
+                page.keyboard().press("Enter");
+                System.out.println("↵  Enter pressed (vision fill)");
+                return note;
+            }
+
+            case "press" -> {
+                String key = action.getValue() != null && !action.getValue().isBlank() ? action.getValue() : "Enter";
+                page.mouse().click(x, y);
+                page.keyboard().press(key);
+            }
+
+            // Vision elements come from a viewport screenshot: they are already on screen
+            case "scroll" -> page.waitForTimeout(200);
+
+            case "select" -> {
+                return "select needs a native <select> from the DOM list, not a vision element";
+            }
+
+            default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
+        }
+        return "";
+    }
+
+    /** Reads the focused field back after a coordinate fill; "" if it matches or can't be read. */
+    private String verifyFocusedField(Page page, String expected) {
+        if (expected == null || expected.isBlank()) return "";
+        try {
+            Object actual = page.evaluate("""
+                () => { const a = document.activeElement;
+                        if (!a || a === document.body) return null;
+                        if ('value' in a && typeof a.value === 'string') return a.value;
+                        return a.isContentEditable ? a.innerText : null; }
+                """);
+            if (actual == null) return ""; // focus is not a text field we can read — don't penalise
+            return fieldMatches(actual.toString(), expected) ? ""
+                : "field shows '" + actual + "' instead of '" + expected + "'";
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /** Selects an option of a native &lt;select&gt; by value or visible label; returns "" on success. */
@@ -654,6 +731,17 @@ public class ExecutionLoopService {
         if (uid == null || uid.isBlank())
             throw new IllegalArgumentException("UID is blank");
         return locatorResolver.resolve(page, uid);
+    }
+
+    private static DomElement findElement(String uid, List<DomElement> elements) {
+        if (uid == null || uid.isBlank()) return null;
+        return elements.stream().filter(e -> uid.equals(e.getUid())).findFirst().orElse(null);
+    }
+
+    /** True for Mirage (screenshot-detected) elements, which are acted on by coordinates. */
+    static boolean isVisionElement(DomElement e) {
+        return e != null && ((e.getUid() != null && e.getUid().startsWith("vision-"))
+            || "mirage".equals(e.getSource()));
     }
 
     private boolean isSearchInput(String uid, List<DomElement> elements) {

@@ -67,6 +67,19 @@ class LlmClientTest {
 	}
 
 	@Test
+	void visionElementsAreMarkedInElementList() throws Exception {
+		LlmClient client = new LlmClient();
+		DomElement dom = element("uuid-1", "button", "Add to Cart");
+		DomElement vision = element("vision-abc", "vision", "Play");
+		vision.setSource("mirage");
+
+		var arr = mapper.readTree(client.buildElementList(List.of(dom, vision), List.of()));
+		assertTrue(arr.get(0).path("source").isMissingNode());
+		assertEquals("vision", arr.get(1).path("source").asText());
+		assertEquals("vision-abc", client.parseAction("{\"action\":\"click\",\"uid\":\"E2\"}").getUid());
+	}
+
+	@Test
 	void emptyPlanIsExhausted() {
 		LlmClient client = new LlmClient();
 		assertTrue(client.isPlanExhausted()); // empty plan

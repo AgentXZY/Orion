@@ -14,7 +14,22 @@ public class DomElement {
     private String href;
     private boolean selected; // checked / aria-selected / "selected|active" class
 
+    // Viewport-pixel center of the element (DOM: bounding rect; Mirage: bbox center)
+    private Double centerX;
+    private Double centerY;
+    /** "dom" for DOM-captured elements, "mirage" for vision-detected ones. */
+    private String source = "dom";
+
     public DomElement() {}
+
+    public Double getCenterX() { return centerX; }
+    public void setCenterX(Double centerX) { this.centerX = centerX; }
+
+    public Double getCenterY() { return centerY; }
+    public void setCenterY(Double centerY) { this.centerY = centerY; }
+
+    public String getSource() { return source; }
+    public void setSource(String source) { this.source = source; }
 
     private boolean inPopup;   // inside an open dialog / dropdown / autocomplete list
     private boolean offscreen; // on the page but outside the viewport (needs scroll)

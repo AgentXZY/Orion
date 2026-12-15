@@ -36,6 +36,26 @@ class SnapshotEngineTest {
 		assertEquals(true, LlmClient.displayScore(visibleInput) > LlmClient.displayScore(offscreenButton));
 	}
 
+	@Test
+	void visionElementsNearDomElementsAreDroppedAsDuplicates() {
+		DomElement dom = centered(element("Search", false), 100, 100);
+		DomElement noCenter = element("hidden", false); // DOM element without a center is ignored
+		DomElement nearby = centered(element("Search icon", false), 110, 115); // ~18px away
+		nearby.setSource("mirage");
+		DomElement far = centered(element("Canvas button", false), 400, 300);
+		far.setSource("mirage");
+
+		List<DomElement> merged = SnapshotEngine.mergeVisionElements(
+				List.of(dom, noCenter), List.of(nearby, far), SnapshotEngine.VISION_DEDUP_PX);
+		assertEquals(List.of(dom, noCenter, far), merged);
+	}
+
+	private static DomElement centered(DomElement e, double x, double y) {
+		e.setCenterX(x);
+		e.setCenterY(y);
+		return e;
+	}
+
 	private static DomElement element(String text, boolean inPopup) {
 		DomElement e = new DomElement();
 		e.setUid(text);

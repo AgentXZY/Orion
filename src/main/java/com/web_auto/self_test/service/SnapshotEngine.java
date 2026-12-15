@@ -29,9 +29,14 @@ public class SnapshotEngine {
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final EmbeddingClient embeddingClient;
+    private final VisionClient visionClient;
 
-    public SnapshotEngine(EmbeddingClient embeddingClient) {
+    /** Vision elements closer than this (px) to a DOM element are duplicates of it. */
+    static final double VISION_DEDUP_PX = 25;
+
+    public SnapshotEngine(EmbeddingClient embeddingClient, VisionClient visionClient) {
         this.embeddingClient = embeddingClient;
+        this.visionClient = visionClient;
     }
 
     /** @param query text to rank elements against: the goal plus the current plan step */
@@ -224,6 +229,7 @@ public class SnapshotEngine {
                         const tag  = el.tagName.toLowerCase();
                         const href = (tag === 'a' && el.href)
                             ? el.href.substring(0, 80) : '';
+                        const rect = el.getBoundingClientRect();
 
                         allElements.push({
                             uid:         el.dataset.aetherId,
@@ -238,7 +244,9 @@ public class SnapshotEngine {
                             selected:    isSelected(el),
                             inPopup:     inPopup(el),
                             offscreen:   !isInViewport(el),
-                            href:        href
+                            href:        href,
+                            centerX:     rect.left + rect.width  / 2,
+                            centerY:     rect.top  + rect.height / 2
                         });
 
                         if (el.shadowRoot) collectFromRoot(el.shadowRoot);
@@ -283,7 +291,11 @@ public class SnapshotEngine {
                     // Popup items first, then visible, then off-screen; cap to bound embedding cost
                     const rank = e => (e.inPopup ? 0 : 2) + (e.offscreen ? 1 : 0);
                     allElements.sort((a, b) => rank(a) - rank(b));
-                    return JSON.stringify({ elements: allElements.slice(0, 300) });
+                    return JSON.stringify({
+                        elements:       allElements.slice(0, 300),
+                        viewportWidth:  window.innerWidth,
+                        viewportHeight: window.innerHeight
+                    });
                 })()
             """);
 
@@ -293,14 +305,53 @@ public class SnapshotEngine {
                 new TypeReference<List<DomElement>>() {}
             );
 
+            int domCount = elements.size();
+            List<DomElement> vision = detectVisionElements(page,
+                root.path("viewportWidth").asInt(0), root.path("viewportHeight").asInt(0));
+            elements = mergeVisionElements(elements, vision, VISION_DEDUP_PX);
+
             List<DomElement> ranked = rankByRelevance(elements, query);
-            System.out.println("📸 Captured " + elements.size()
-                + " elements, embedding-ranked top " + ranked.size());
+            System.out.println("📸 Captured " + domCount + " elements (+" + (elements.size() - domCount)
+                + " vision), embedding-ranked top " + ranked.size());
             return ranked;
 
         } catch (Exception e) {
             throw new RuntimeException("SnapshotEngine failed", e);
         }
+    }
+
+    // ── Mirage vision (hybrid DOM + vision) ───────────────────────────────────
+
+    /** Screenshot of the viewport → Mirage elements. Empty if disabled or anything fails. */
+    private List<DomElement> detectVisionElements(Page page, int viewportWidth, int viewportHeight) {
+        if (!visionClient.isEnabled() || viewportWidth <= 0 || viewportHeight <= 0) return List.of();
+        try {
+            byte[] screenshot = page.screenshot(); // viewport only: matches the coordinate space
+            return visionClient.detectElements(screenshot, viewportWidth, viewportHeight);
+        } catch (Exception e) {
+            System.out.println("⚠️  Screenshot for vision failed: " + e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * DOM elements plus every vision element whose center is more than
+     * {@code minDistancePx} away from all DOM element centers (the rest are
+     * duplicates of something the DOM snapshot already has).
+     */
+    static List<DomElement> mergeVisionElements(List<DomElement> dom, List<DomElement> vision,
+                                                double minDistancePx) {
+        List<DomElement> merged = new ArrayList<>(dom);
+        if (vision == null) return merged;
+        for (DomElement v : vision) {
+            if (v.getCenterX() == null || v.getCenterY() == null) continue;
+            boolean duplicate = dom.stream()
+                .filter(d -> d.getCenterX() != null && d.getCenterY() != null)
+                .anyMatch(d -> Math.hypot(d.getCenterX() - v.getCenterX(),
+                                          d.getCenterY() - v.getCenterY()) <= minDistancePx);
+            if (!duplicate) merged.add(v);
+        }
+        return merged;
     }
 
     // ── Page state (for planner/executor context) ─────────────────────────────

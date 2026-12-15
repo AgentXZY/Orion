@@ -62,6 +62,13 @@ public class LlmClient {
 	@Value("${aether.llm.json-mode:true}")
 	private boolean jsonMode;
 
+	/**
+	 * Reasoning effort sent with executor calls (per-step click/fill: keep them fast).
+	 * The planner keeps the provider default. Blank = don't send the field.
+	 */
+	@Value("${aether.llm.executor-reasoning-effort:low}")
+	private String executorReasoningEffort = "low";
+
 	@Value("${aether.llm.timeout-seconds:60}")
 	private int timeoutSeconds;
 
@@ -97,7 +104,7 @@ public class LlmClient {
 				recentHistory(executionHistory), failureReason);
 
 		System.out.println("🧠 Planner model: " + plannerModel + (isBootstrap ? " (initial plan)" : " (REPLAN)"));
-		String raw = callLlm(prompt, plannerModel);
+		String raw = callLlm(prompt, plannerModel, null); // planner: provider-default reasoning
 
 		JsonNode node = mapper.readTree(raw);
 		List<PlanStep> steps = parsePlanSteps(node);
@@ -173,7 +180,7 @@ public class LlmClient {
 		String promptText = buildExecutorPrompt(goal, currentUrl, currentStep, expected, pageState,
 				lastResult == null ? "None" : lastResult, recentHistory(executionHistory), elemJson);
 
-		String raw = callLlm(promptText, llmModel);
+		String raw = callLlm(promptText, llmModel, executorReasoningEffort);
 		return parseAction(raw);
 	}
 
@@ -224,7 +231,8 @@ public class LlmClient {
 		}
 	}
 
-	private String callLlm(String prompt, String model) throws Exception {
+	/** @param reasoningEffort e.g. "low"; null/blank leaves the provider's default reasoning */
+	private String callLlm(String prompt, String model, String reasoningEffort) throws Exception {
 		Map<String, Object> message = new HashMap<>();
 		message.put("role", "user");
 		message.put("content", prompt);
@@ -233,6 +241,8 @@ public class LlmClient {
 		body.put("model", model);
 		if (jsonMode)
 			body.put("response_format", Map.of("type", "json_object"));
+		if (reasoningEffort != null && !reasoningEffort.isBlank())
+			body.put("reasoning", Map.of("effort", reasoningEffort.trim()));
 		body.put("messages", List.of(message));
 
 		String bodyJson = mapper.writeValueAsString(body);
@@ -359,6 +369,8 @@ public class LlmClient {
 				compact.put("popup", true);
 			if (e.isOffscreen())
 				compact.put("offscreen", true);
+			if ("mirage".equals(e.getSource()))
+				compact.put("source", "vision"); // detected from the screenshot, no DOM node
 			compactElements.add(compact);
 		}
 		return mapper.writeValueAsString(compactElements);
@@ -438,6 +450,8 @@ public class LlmClient {
 				  If it does, the last step is clicking the final button; the user will be asked to confirm it.
 				- End when the goal is achieved (item in cart, video playing, file downloaded, form submitted, etc.).
 				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
+				- Never guess a brand's .com URL if unsure (e.g., IndiGo Airlines is https://www.goindigo.in, not indigo.com).
+				  When unsure of the exact official domain, start at https://www.google.com and search for it.
 
 				Output ONLY valid JSON:
 				{
@@ -504,6 +518,8 @@ public class LlmClient {
 				    {"action":"click","target":"Search Flight","step_status":"final"}. Use the exact visible text.
 				15. Never enter payment/card details. Payment and final booking/order buttons require the user's
 				    confirmation; the system will ask them.
+				16. Elements with "source": "vision" were detected visually from a screenshot (no DOM node). Use them
+				    only with click or fill, and prefer a regular element with the same label when one is listed.
 
 				step_status: "final" if this action should finish the step, "in_progress" if the step needs more actions
 				after this one, "already_done" or "blocked" as described above.
