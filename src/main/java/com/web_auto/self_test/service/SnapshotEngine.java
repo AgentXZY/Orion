@@ -303,7 +303,13 @@ public class SnapshotEngine {
                     });
 
                     // Popup items first, then visible, then off-screen; cap to bound embedding cost
-                    const rank = e => (e.inPopup ? 0 : 2) + (e.offscreen ? 1 : 0);
+                    // Popup text-entry controls (a modal's search box) rank above the popup's rows,
+                    // so a modal with hundreds of rows cannot push them past the 300 cap.
+                    const NON_TEXT = ['button','submit','checkbox','radio','image','reset','hidden'];
+                    const isFormCtl = e => (e.tag === 'input' && !NON_TEXT.includes((e.type || '').toLowerCase()))
+                        || e.tag === 'textarea' || e.tag === 'select'
+                        || ['searchbox','combobox','textbox'].includes((e.role || '').toLowerCase());
+                    const rank = e => (e.inPopup ? (isFormCtl(e) ? -1 : 0) : 2) + (e.offscreen ? 1 : 0);
                     allElements.sort((a, b) => rank(a) - rank(b));
                     return JSON.stringify({
                         elements:       allElements.slice(0, 300),
@@ -498,9 +504,16 @@ public class SnapshotEngine {
      */
     static List<DomElement> popupFirst(List<DomElement> elements, List<Integer> rankedIdx, int limit) {
         List<DomElement> result = new ArrayList<>();
+        // 1. Reserved top slots: text-entry controls inside the open popup (its search /
+        //    filter box). A modal with hundreds of rows must never evict them.
         for (int idx : rankedIdx) {
             DomElement e = elements.get(idx);
-            if (e.isInPopup() && result.size() < POPUP_LIMIT) result.add(e);
+            if (e.isInPopup() && isFormControl(e) && result.size() < limit) result.add(e);
+        }
+        // 2. Remaining popup slots: the popup's rows / options
+        for (int idx : rankedIdx) {
+            DomElement e = elements.get(idx);
+            if (e.isInPopup() && result.size() < POPUP_LIMIT && !result.contains(e)) result.add(e);
         }
         for (int idx : rankedIdx) {
             if (result.size() >= limit) break;
@@ -508,6 +521,21 @@ public class SnapshotEngine {
             if (!result.contains(e)) result.add(e);
         }
         return result;
+    }
+
+    /**
+     * Text-entry form control: input (not button/checkbox/radio-like), textarea, select,
+     * or role searchbox / combobox / textbox. Checkbox rows are deliberately excluded,
+     * otherwise a filter modal with 100 checkboxes would claim every reserved slot.
+     */
+    static boolean isFormControl(DomElement e) {
+        String tag  = e.getTag()  == null ? "" : e.getTag().toLowerCase();
+        String role = e.getRole() == null ? "" : e.getRole().toLowerCase();
+        String type = e.getType() == null ? "" : e.getType().toLowerCase();
+        if (tag.equals("input"))
+            return !List.of("button", "submit", "checkbox", "radio", "image", "reset", "hidden").contains(type);
+        return tag.equals("textarea") || tag.equals("select")
+            || role.equals("searchbox") || role.equals("combobox") || role.equals("textbox");
     }
 
     /** @param query the goal plus the current plan step, so ranking follows what we're doing now */

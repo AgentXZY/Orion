@@ -455,6 +455,10 @@ public class LlmClient {
 				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
 				- Never guess a brand's .com URL if unsure (e.g., IndiGo Airlines is https://www.goindigo.in, not indigo.com).
 				  When unsure of the exact official domain, start at https://www.google.com and search for it.
+				- Never assume a user-requested software version, date, or option does not exist due to your training
+				  cutoff (current year is %s). Always create an explicit step to select the exact version/option requested
+				  by the user on the page, and only fall back to the closest available option on the page if the executor
+				  sees it is genuinely absent.
 
 				Output ONLY valid JSON:
 				{
@@ -465,7 +469,7 @@ public class LlmClient {
 				  ]
 				}
 				"""
-				.formatted(goal, context);
+				.formatted(goal, context, java.time.Year.now());
 	}
 
 	private String buildExecutorPrompt(String goal, String currentUrl, String currentStep, String expectedOutcome,
@@ -496,6 +500,8 @@ public class LlmClient {
 				- Search box = the main text input for typing (NOT the microphone/voice button)
 				- Add to Cart / Buy Now = the primary purchase button (NOT format options like Hardcover, Paperback, Size, Color)
 				- From / To / Origin / Destination fields must not be mixed up
+				- Never mark a step 'final' if you clicked a DIFFERENT item than what the current step asked for
+				  (e.g., do not mark an 'Add Web' step 'final' after clicking 'Lombok').
 				4. Use "fill" when the step requires typing text. Use "click" when the step requires selecting or pressing a button.
 				5. If your last action had no visible effect, check whether the step is already achieved (rule 1).
 				   Never pick an element that contradicts the GOAL just to try something different

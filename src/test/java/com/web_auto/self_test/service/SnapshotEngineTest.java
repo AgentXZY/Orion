@@ -1,6 +1,7 @@
 package com.web_auto.self_test.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.util.List;
 
@@ -48,6 +49,54 @@ class SnapshotEngineTest {
 		List<DomElement> merged = SnapshotEngine.mergeVisionElements(
 				List.of(dom, noCenter), List.of(nearby, far), SnapshotEngine.VISION_DEDUP_PX);
 		assertEquals(List.of(dom, noCenter, far), merged);
+	}
+
+	@Test
+	void popupSearchInputIsNeverEvictedByManyPopupRows() throws Exception {
+		// start.spring.io-like modal: 35 dependency rows ranked above the modal's search input
+		List<DomElement> all = new java.util.ArrayList<>();
+		for (int i = 0; i < 35; i++) {
+			DomElement row = element("Dependency " + i, true);
+			row.setTag("li");
+			all.add(row);
+		}
+		for (int i = 0; i < 10; i++) all.add(element("page link " + i, false));
+		DomElement search = element("Search dependencies", true);
+		search.setTag("input");
+		search.setType("text");
+		all.add(search); // ranked last by the embedding
+
+		List<Integer> ranked = new java.util.ArrayList<>();
+		for (int i = 0; i < all.size(); i++) ranked.add(i);
+
+		List<DomElement> out = SnapshotEngine.popupFirst(all, ranked, 50);
+		assertSame(search, out.get(0));                                  // reserved top slot
+		assertEquals(all.size(), out.size()); // 46 < limit: everything kept, nothing duplicated
+		assertEquals(true, out.subList(0, 25).stream().allMatch(DomElement::isInPopup)); // popup block first
+		assertEquals(1, out.stream().filter(e -> e == search).count());  // not duplicated
+
+		// and it survives the executor's 40-element cap as E1
+		LlmClient client = new LlmClient();
+		var list = new com.fasterxml.jackson.databind.ObjectMapper()
+				.readTree(client.buildElementList(out, List.of()));
+		assertEquals("Search dependencies", list.get(0).path("label").asText());
+	}
+
+	@Test
+	void popupCheckboxesAndRowsDoNotClaimReservedSlots() {
+		DomElement checkbox = element("Include beta", true);
+		checkbox.setTag("input");
+		checkbox.setType("checkbox");
+		DomElement combo = element("Version", true);
+		combo.setTag("div");
+		combo.setRole("combobox");
+		DomElement row = element("Option A", true);
+		row.setTag("li");
+
+		List<DomElement> out = SnapshotEngine.popupFirst(List.of(checkbox, row, combo), List.of(0, 1, 2), 10);
+		assertEquals(List.of(combo, checkbox, row), out); // only the combobox is reserved
+		assertEquals(false, SnapshotEngine.isFormControl(checkbox));
+		assertEquals(true, SnapshotEngine.isFormControl(combo));
 	}
 
 	@Test
