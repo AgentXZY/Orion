@@ -113,15 +113,15 @@ public class LlmClient {
 
 		if (isBootstrap) {
 			// Sanity check: extract key nouns from goal and verify URL contains
-			// at least one of them. If not, fall back to Google search.
+			// at least one of them. If not, fall back to a DuckDuckGo search.
 			if (url.isBlank() || !urlMatchesGoal(url, goal)) {
 				System.out.println("⚠️  Planner URL '" + url
-						+ "' doesn't match goal keywords — falling back to Google search.");
+						+ "' doesn't match goal keywords — falling back to DuckDuckGo search.");
 				steps.add(0, new PlanStep("Fill the search box with '" + goal + "'",
-						"Google search results for the query are shown"));
+						"Search results for the query are shown"));
 				steps.add(1, new PlanStep("Click the most relevant search result",
 						"The relevant website is open"));
-				url = "https://www.google.com";
+				url = "https://duckduckgo.com";
 			}
 		}
 
@@ -453,8 +453,15 @@ public class LlmClient {
 				- Include EVERY step needed to reach the final goal (e.g., if the goal is to play a video or open a product,
 				  include clicking the search result as an explicit step—do not stop the plan at typing the search query).
 				- "url": the page to start from. For a REPLAN use "" to stay on the current page.
-				- Never guess a brand's .com URL if unsure (e.g., IndiGo Airlines is https://www.goindigo.in, not indigo.com).
-				  When unsure of the exact official domain, start at https://www.google.com and search for it.
+				- Navigate directly to the official website URL whenever known—including non-.com TLDs like .org, .in, .io,
+				  or .dev (e.g., https://www.goindigo.in, https://tlauncher.org, https://start.spring.io). Only when genuinely
+				  unsure of the official domain, start at https://duckduckgo.com instead of Google Search.
+				- Keep each plan step atomic (one UI interaction per step). Never bundle clicking a button that opens a
+				  modal/dialog/menu together with typing or selecting items inside that modal—always make opening the modal
+				  its own separate step.
+				- Do NOT invent steps to click 'Options', 'More Options', or 'Menu' buttons unless needed; preserve EVERY
+				  user-requested setting (language, build tool, version, group, artifact, dependencies) across both initial
+				  plans and replans.
 				- Never assume a user-requested software version, date, or option does not exist due to your training
 				  cutoff (current year is %s). Always create an explicit step to select the exact version/option requested
 				  by the user on the page, and only fall back to the closest available option on the page if the executor
@@ -532,11 +539,17 @@ public class LlmClient {
 				17. If the current page ALREADY visibly displays the exact item, link, or outcome needed for the OVERALL GOAL
 				    (even before earlier search/navigation steps run), interact with it directly or mark intermediate steps
 				    'already_done' instead of taking a redundant detour.
+				18. If an unintended full-screen navigation drawer, sidebar menu, or promotional overlay (with a close button
+				    like '×', 'Close', or 'Dismiss') covers the main form or content, immediately click its close button or
+				    press 'Escape' ({"action":"press","value":"Escape","step_status":"in_progress"}) before continuing.
 
 				step_status: Set step_status to 'final' whenever your action completes the CURRENT PLAN STEP (such as typing
 				into a search box that auto-submits, or clicking a link/button that opens the next page). Only use
 				'in_progress' when more actions are required on the SAME step. Use "already_done" or "blocked" as
 				described above.
+				If the current step requires typing text or selecting an option inside a modal/dropdown, and your current
+				action only clicks the trigger button to OPEN that modal/dropdown (its contents then appear with
+				"popup": true), you MUST set step_status to 'in_progress'—never 'final'.
 
 				Allowed actions: click | fill | select | press | scroll | navigate | none | replan | complete
 
@@ -553,7 +566,7 @@ public class LlmClient {
 	 * words from the goal (length > 3, not stopwords) and checks if any appear in
 	 * the URL's domain.
 	 */
-	private boolean urlMatchesGoal(String url, String goal) {
+	static boolean urlMatchesGoal(String url, String goal) {
 		// Extract domain from URL
 		String domain = url.toLowerCase().replaceAll("https?://", "").replaceAll("www\\.", "").replaceAll("/.*", "");
 
@@ -569,8 +582,9 @@ public class LlmClient {
 					return true;
 			}
 		}
-		// Special case: Google/Bing search is always acceptable as fallback
-		if (domain.contains("google") || domain.contains("bing"))
+		// Special case: a search engine start page is always acceptable (the planner is told
+		// to start at DuckDuckGo when unsure — that must not be overridden)
+		if (domain.contains("duckduckgo") || domain.contains("google") || domain.contains("bing"))
 			return true;
 		return false;
 	}

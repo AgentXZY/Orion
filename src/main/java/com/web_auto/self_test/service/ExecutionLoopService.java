@@ -288,6 +288,10 @@ public class ExecutionLoopService {
                     executionHistory.add("verified: " + done);
                     lastResult = "Step judged already achieved: " + done;
                     consecutiveFailures = 0;
+                    // New step: fresh loop guards
+                    sameClickCount = 0;
+                    lastClickedUid = "";
+                    lastActionKey  = "";
                     System.out.println("☑️  " + lastResult);
                     continue;
                 }
@@ -409,6 +413,7 @@ public class ExecutionLoopService {
                                 System.out.println("⏭️  Page navigated after " + act
                                     + " — advancing the plan (executor said " + status + ")");
                             llmClient.advancePlanStep();
+                            lastActionKey = ""; // new step: fresh repeated-fill guard
                         }
                     } else {
                         consecutiveFailures++;
@@ -418,15 +423,12 @@ public class ExecutionLoopService {
                         System.out.println("⚠️  " + lastResult);
                     }
 
-                    // Track repeated clicks on same element
-                    if ("click".equals(act) && action.getUid() != null) {
-                        if (action.getUid().equals(lastClickedUid)) {
-                            sameClickCount++;
-                        } else {
-                            sameClickCount = 0;
-                            lastClickedUid = action.getUid();
-                        }
-                    }
+                    // Track repeated ineffective clicks on the same element; any effective
+                    // action (and so any plan advance) resets the guard
+                    sameClickCount = sameClickCountAfter(act, action.getUid(), effective,
+                        lastClickedUid, sameClickCount);
+                    if (effective) lastClickedUid = "";
+                    else if ("click".equals(act) && action.getUid() != null) lastClickedUid = action.getUid();
 
                 } catch (Exception e) {
                     String msg = shortMessage(e);
@@ -536,6 +538,18 @@ public class ExecutionLoopService {
             return ". No suggestion list appeared.";
         return ". Suggestions shown: " + String.join(" | ", suggestions)
             + " → typing did not choose anything yet: click the matching suggestion or press Enter.";
+    }
+
+    /**
+     * Same-element click counter after an executed action. An effective action resets
+     * it to 0 (so a successful 3rd attempt never causes a false replan on the next
+     * step); an ineffective click on the same element as last time increments it.
+     */
+    static int sameClickCountAfter(String act, String uid, boolean effective,
+                                   String lastClickedUid, int sameClickCount) {
+        if (effective) return 0;
+        if (!"click".equals(act) || uid == null) return sameClickCount;
+        return uid.equals(lastClickedUid) ? sameClickCount + 1 : 0;
     }
 
     /** Returns why a replan is needed, or null if execution should continue. */

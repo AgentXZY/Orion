@@ -80,6 +80,15 @@ class LlmClientTest {
 	}
 
 	@Test
+	void searchEngineStartPagesAndNonComOfficialSitesAreAccepted() {
+		// DuckDuckGo (the planner's "unsure" start page) must not be overridden by the fallback
+		assertTrue(LlmClient.urlMatchesGoal("https://duckduckgo.com", "Download TLauncher for Windows"));
+		assertTrue(LlmClient.urlMatchesGoal("https://tlauncher.org", "Download TLauncher for Windows"));
+		assertTrue(LlmClient.urlMatchesGoal("https://www.goindigo.in", "Book an IndiGo flight to Delhi"));
+		assertTrue(!LlmClient.urlMatchesGoal("https://example.com", "Book an IndiGo flight to Delhi"));
+	}
+
+	@Test
 	void emptyPlanIsExhausted() {
 		LlmClient client = new LlmClient();
 		assertTrue(client.isPlanExhausted()); // empty plan

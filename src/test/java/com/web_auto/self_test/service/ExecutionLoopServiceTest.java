@@ -110,6 +110,28 @@ class ExecutionLoopServiceTest {
 	}
 
 	@Test
+	void successfulClickResetsRepeatedClickGuard() {
+		// two ineffective repeats of the same click: guard is armed (3rd identical click → replan)
+		int count = ExecutionLoopService.sameClickCountAfter("click", "uid-1", false, "", 0); // first click
+		assertTrue(count == 0);
+		count = ExecutionLoopService.sameClickCountAfter("click", "uid-1", false, "uid-1", count);
+		count = ExecutionLoopService.sameClickCountAfter("click", "uid-1", false, "uid-1", count);
+		assertTrue(count == 2);
+		assertNotNull(ExecutionLoopService.replanReason(null, 0, 3, count, "INEFFECTIVE"));
+
+		// the 3rd attempt succeeds: guard resets, so the next step does not replan
+		count = ExecutionLoopService.sameClickCountAfter("click", "uid-1", true, "uid-1", 1);
+		assertTrue(count == 0);
+		assertNull(ExecutionLoopService.replanReason(null, 0, 3, count, "OK"));
+
+		// any effective action resets it; non-click ineffective actions leave it unchanged
+		assertTrue(ExecutionLoopService.sameClickCountAfter("fill", "uid-2", true, "uid-1", 1) == 0);
+		assertTrue(ExecutionLoopService.sameClickCountAfter("fill", "uid-2", false, "uid-1", 1) == 1);
+		// a different element restarts the count
+		assertTrue(ExecutionLoopService.sameClickCountAfter("click", "uid-3", false, "uid-1", 1) == 0);
+	}
+
+	@Test
 	void scrollThatDidNotMoveIsIneffective() {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));
