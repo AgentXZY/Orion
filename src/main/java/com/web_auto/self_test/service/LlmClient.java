@@ -558,7 +558,8 @@ public class LlmClient {
 				Strict rules:
 				1. First compare PAGE STATE and the elements with the EXPECTED OUTCOME. Elements marked "selected": true
 				   are currently selected/checked. If the step is already achieved (e.g. the wanted option is selected,
-				   the field already has the value), return {"action":"none","step_status":"already_done"} without acting.
+				   the field already has the value), return {"action":"none","step_status":"already_done"} without acting
+				   (but see rule 20: only with explicit evidence).
 				2. Otherwise do exactly ONE action that best advances the CURRENT PLAN STEP.
 				3. Prefer the most specific matching element. Important distinctions:
 				- Search box = the main text input for typing (NOT the microphone/voice button)
@@ -604,6 +605,11 @@ public class LlmClient {
 				    plan step), do NOT click it again (which would toggle it off)—return
 				    {"action":"none","step_status":"already_done"} instead. Elements with "selected": true, items named in
 				    PAGE STATE, and earlier "click"/"verified" entries in Recent history all count as already added.
+				20. Do NOT return 'already_done' unless the exact requested value or option (e.g., exact version number like
+				    '4.0.10' or '4.0.11', exact field text, or exact selected item) is explicitly visible and marked selected
+				    in the current page state. When in doubt—or if the requested value is not visible—inspect/open the
+				    dropdown or list first instead of returning 'already_done'. A similar value (e.g. '4.0.10' when
+				    '4.0.11' is requested) does NOT count.
 
 				step_status: Set step_status to 'final' whenever your action completes the CURRENT PLAN STEP (such as typing
 				into a search box that auto-submits, or clicking a link/button that opens the next page). Only use

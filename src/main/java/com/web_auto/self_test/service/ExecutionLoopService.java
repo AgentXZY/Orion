@@ -361,6 +361,7 @@ public class ExecutionLoopService {
                 if ("click".equals(act)
                         && isTerminalAction(safetyGateLabel(findElement(action.getUid(), elements)))) {
                     String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
+                    System.out.println("[PRE-FLIGHT] Checking goal before clicking '" + label + "'");
                     LlmClient.PreflightResult verdict = null;
                     long preflightStart = System.nanoTime();
                     try {
@@ -601,12 +602,19 @@ public class ExecutionLoopService {
         return label != null && SENSITIVE.matcher(label.replaceAll("\\s+", " ")).find();
     }
 
-    private static final java.util.regex.Pattern TERMINAL = java.util.regex.Pattern.compile(
-        "(?i)\\b(generate|submit|checkout|place order|confirm booking|book now|search flights|download)\\b");
+    private static final List<String> TERMINAL_KEYWORDS = List.of(
+        "generate", "submit", "checkout", "place order", "confirm booking", "book now", "search flights", "download");
 
-    /** True for buttons that commit the whole task (Generate, Submit, Checkout, Download, ...). */
+    /**
+     * True for buttons that commit the whole task (Generate, Submit, Checkout, Download, ...).
+     * Plain case-insensitive substring match: button text is often glued to a shortcut hint
+     * ("GENERATECTRL + ⏎") or written in camel case ("SubmitOrder"), which word boundaries miss.
+     * A false positive only costs one fail-open, capped verification call.
+     */
     static boolean isTerminalAction(String label) {
-        return label != null && TERMINAL.matcher(label.replaceAll("\\s+", " ")).find();
+        if (label == null) return false;
+        String l = label.replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        return TERMINAL_KEYWORDS.stream().anyMatch(l::contains);
     }
 
     enum PreflightDecision { PROCEED, BLOCK, PROCEED_AFTER_CAP }

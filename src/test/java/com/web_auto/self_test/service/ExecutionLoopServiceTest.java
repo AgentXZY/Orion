@@ -160,10 +160,19 @@ class ExecutionLoopServiceTest {
 		for (String s : java.util.List.of("GENERATE", "Generate project", "Submit", "Proceed to Checkout",
 				"Place order", "Confirm booking", "Book now", "Search Flights", "Download", "Download TLauncher"))
 			assertTrue(ExecutionLoopService.isTerminalAction(s), s);
-		for (String s : java.util.List.of("Generated report", "Downloads folder", "Search", "Add dependencies",
-				"Spring Web", "Flights", ""))
+		for (String s : java.util.List.of("Search", "Add dependencies", "Spring Web", "Flights", "Explore", ""))
 			assertFalse(ExecutionLoopService.isTerminalAction(s), s);
 		assertFalse(ExecutionLoopService.isTerminalAction(null));
+	}
+
+	@Test
+	void terminalMatcherCatchesConcatenatedLabels() {
+		// start.spring.io renders the shortcut hint glued to the button text
+		assertTrue(ExecutionLoopService.isTerminalAction("GENERATECTRL + ⏎"));
+		assertTrue(ExecutionLoopService.isTerminalAction("SubmitOrder"));
+		assertTrue(ExecutionLoopService.isTerminalAction("checkoutNow"));
+		assertTrue(ExecutionLoopService.isTerminalAction("Book\n  now"));
+		assertTrue(ExecutionLoopService.isTerminalAction("DOWNLOADZIP"));
 	}
 
 	@Test
