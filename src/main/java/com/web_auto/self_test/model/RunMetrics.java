@@ -36,6 +36,7 @@ public class RunMetrics {
         private final Map<Stage, Long> stageNs = new EnumMap<>(Stage.class);
         private long totalNs = -1;
         private boolean finalVerification;
+        private boolean embeddingCached;
 
         StepMetrics(int step, long startNs) {
             this.step = step;
@@ -53,6 +54,11 @@ public class RunMetrics {
         }
 
         public void markFinalVerification() { finalVerification = true; }
+
+        /** The ranked element list was reused from the cache: no embedding call this step. */
+        public void markEmbeddingCached() { embeddingCached = true; }
+
+        public boolean isEmbeddingCached() { return embeddingCached; }
 
         public boolean isFinalVerification() { return finalVerification; }
 
@@ -77,6 +83,10 @@ public class RunMetrics {
             for (Stage s : Stage.values()) {
                 long ms = getStageMs(s);
                 if (s == Stage.REPLAN && ms < 0) continue; // only shown when a replan happened
+                if (s == Stage.EMBEDDING && ms < 0 && embeddingCached) {
+                    parts.add(s.label() + ": cached");
+                    continue;
+                }
                 parts.add(s.label() + ": " + (ms < 0 ? "skipped" : ms + "ms"));
             }
             return "⏱️ Step " + step + ": " + getTotalMs() + "ms [" + String.join(" | ", parts) + "]"
@@ -198,6 +208,8 @@ public class RunMetrics {
         sb.append(String.format("%-14s %12s %10s %6d%n", "Step total",
             closedSteps == 0 ? "-" : stepSum + "ms",
             closedSteps == 0 ? "-" : (stepSum / closedSteps) + "ms", closedSteps));
+        long cacheHits = steps.stream().filter(StepMetrics::isEmbeddingCached).count();
+        sb.append(String.format("%-28s %d%n", "Embedding cache hits:", cacheHits));
         sb.append(rule).append('\n');
         StepMetrics fin = getFinalVerificationStep();
         sb.append(String.format("%-28s %s%n", "Final verification:",

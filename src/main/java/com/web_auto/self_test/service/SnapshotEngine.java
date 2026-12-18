@@ -245,15 +245,26 @@ public class SnapshotEngine {
                             ? el.href.substring(0, 80) : '';
                         const rect = el.getBoundingClientRect();
 
+                        // Password / card-number fields: never send their contents to the LLM or logs.
+                        // Their label ("Password") is kept, but never derived from the value.
+                        const autocomplete = safeTrim(el.getAttribute('autocomplete'));
+                        const secret = (el.type || '').toLowerCase() === 'password'
+                            || /current-password|new-password|cc-number/i.test(autocomplete);
+                        const safeLabel = () => truncate(fieldLabel(el)
+                            || safeTrim(el.getAttribute('aria-label')) || safeTrim(el.placeholder)
+                            || safeTrim(el.getAttribute('title')) || '[REDACTED]', 80);
+
                         allElements.push({
                             uid:         el.dataset.aetherId,
                             tag:         tag,
                             role:        truncate(el.getAttribute('role') || '', 20),
                             type:        truncate(el.type   || '', 20),
-                            text:        extractLabel(el),
+                            text:        secret ? safeLabel() : extractLabel(el),
                             placeholder: truncate(safeTrim(el.placeholder), 40),
                             ariaLabel:   truncate(safeTrim(el.getAttribute('aria-label')), 40),
-                            value:       truncate(safeTrim(el.value), 40),
+                            value:       secret ? (safeTrim(el.value) ? '[REDACTED]' : '')
+                                                : truncate(safeTrim(el.value), 40),
+                            autocomplete: truncate(autocomplete, 40),
                             enabled:     !el.disabled && !el.getAttribute('disabled'),
                             selected:    isSelected(el),
                             inPopup:     inPopup(el),
@@ -325,6 +336,7 @@ public class SnapshotEngine {
                 root.get("elements").toString(),
                 new TypeReference<List<DomElement>>() {}
             );
+            elements.forEach(SnapshotEngine::redactSensitive); // backstop for the JS redaction
 
             int domCount = elements.size();
             if (visionClient.isEnabled()) {
@@ -339,9 +351,7 @@ public class SnapshotEngine {
                 }
             }
 
-            long embedStart = System.nanoTime();
-            List<DomElement> ranked = rankByRelevance(elements, query);
-            record(metrics, Stage.EMBEDDING, embedStart);
+            List<DomElement> ranked = rankWithCache(elements, query, metrics);
             System.out.println("📸 Captured " + domCount + " elements (+" + (elements.size() - domCount)
                 + " vision), embedding-ranked top " + ranked.size());
             return ranked;
@@ -450,8 +460,15 @@ public class SnapshotEngine {
                     if (window.__aetherObserver) window.__aetherObserver.disconnect();
                     window.__aetherMutations = 0;
                     window.__aetherObserver = new MutationObserver(list => {
+                        // The agent's own target highlight box is not a page change
+                        const isHl = n => !!n && n.id === '__aether_hl';
                         for (const m of list) {
                             if (m.type === 'attributes' && m.attributeName === 'data-aether-id') continue;
+                            if (isHl(m.target)) continue;
+                            if (m.type === 'childList') {
+                                const nodes = [...m.addedNodes, ...m.removedNodes];
+                                if (nodes.length > 0 && nodes.every(isHl)) continue;
+                            }
                             window.__aetherMutations++;
                         }
                     });
@@ -536,6 +553,79 @@ public class SnapshotEngine {
             return !List.of("button", "submit", "checkbox", "radio", "image", "reset", "hidden").contains(type);
         return tag.equals("textarea") || tag.equals("select")
             || role.equals("searchbox") || role.equals("combobox") || role.equals("textbox");
+    }
+
+    // ── Change-gated embedding cache ──────────────────────────────────────────
+
+    private String cachedRankKey;
+    private List<DomElement> cachedRanked;
+
+    /**
+     * Embedding ranking, reused when neither the page (element signature) nor the
+     * query (goal + current plan step) changed since the last call — e.g. after a
+     * rejected action — so no embedding call is made for an identical snapshot.
+     */
+    synchronized List<DomElement> rankWithCache(List<DomElement> elements, String query, StepMetrics metrics) {
+        String key = elementsSignature(elements) + "|" + nullToEmpty(query);
+        if (key.equals(cachedRankKey) && cachedRanked != null) {
+            if (metrics != null) metrics.markEmbeddingCached();
+            System.out.println("♻️  Page and step unchanged — reusing the cached element ranking");
+            return new ArrayList<>(cachedRanked);
+        }
+        long embedStart = System.nanoTime();
+        List<DomElement> ranked = rankByRelevance(elements, query);
+        record(metrics, Stage.EMBEDDING, embedStart);
+        cachedRankKey = key;
+        cachedRanked = List.copyOf(ranked);
+        return ranked;
+    }
+
+    /**
+     * SHA-256 over everything that can change what the executor sees. Vision uids are
+     * regenerated every snapshot, so vision elements are identified by label + position.
+     */
+    static String elementsSignature(List<DomElement> elements) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            for (DomElement e : elements) {
+                String line = String.join("\u0001",
+                    "mirage".equals(e.getSource()) ? "vision" : String.valueOf(e.getUid()),
+                    String.valueOf(e.getTag()), String.valueOf(e.getRole()), String.valueOf(e.getType()),
+                    String.valueOf(e.getText()), String.valueOf(e.getValue()),
+                    String.valueOf(e.getAriaLabel()), String.valueOf(e.getPlaceholder()),
+                    String.valueOf(e.getHref()),
+                    e.isSelected() + "," + e.isInPopup() + "," + e.isOffscreen() + "," + e.isEnabled(),
+                    e.getCenterX() == null ? "" : String.valueOf(Math.round(e.getCenterX())),
+                    e.getCenterY() == null ? "" : String.valueOf(Math.round(e.getCenterY()))) + "\n";
+                digest.update(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e); // SHA-256 is always available
+        }
+    }
+
+    // ── Sensitive-input redaction ─────────────────────────────────────────────
+
+    static final String REDACTED = "[REDACTED]";
+
+    /** Password field, or autocomplete current-password / new-password / cc-number. */
+    static boolean isSensitiveInput(DomElement e) {
+        if (e == null) return false;
+        String type = e.getType() == null ? "" : e.getType().toLowerCase();
+        String ac   = e.getAutocomplete() == null ? "" : e.getAutocomplete().toLowerCase();
+        return type.equals("password") || ac.contains("current-password")
+            || ac.contains("new-password") || ac.contains("cc-number");
+    }
+
+    /** Replaces a sensitive field's captured value (and any text equal to it) with [REDACTED]. */
+    static void redactSensitive(DomElement e) {
+        if (!isSensitiveInput(e)) return;
+        String value = e.getValue();
+        if (value != null && !value.isBlank() && !REDACTED.equals(value)) {
+            if (value.equals(e.getText())) e.setText(REDACTED);
+            e.setValue(REDACTED);
+        }
     }
 
     /** @param query the goal plus the current plan step, so ranking follows what we're doing now */

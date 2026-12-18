@@ -19,8 +19,13 @@ public class DomElement {
     private Double centerY;
     /** "dom" for DOM-captured elements, "mirage" for vision-detected ones. */
     private String source = "dom";
+    /** The element's autocomplete attribute (used to detect password / card fields). */
+    private String autocomplete;
 
     public DomElement() {}
+
+    public String getAutocomplete() { return autocomplete; }
+    public void setAutocomplete(String autocomplete) { this.autocomplete = autocomplete; }
 
     public Double getCenterX() { return centerX; }
     public void setCenterX(Double centerX) { this.centerX = centerX; }

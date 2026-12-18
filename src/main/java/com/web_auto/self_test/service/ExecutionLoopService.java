@@ -2,7 +2,9 @@ package com.web_auto.self_test.service;
 
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 
@@ -53,6 +55,17 @@ public class ExecutionLoopService {
     /** Grace wait after planner navigations so SPAs finish hydrating before the snapshot. */
     @Value("${aether.agent.navigation-settle-ms:800}")
     private int navigationSettleMs;
+
+    /** -Daether.agent.dry-run=true: highlight click/fill targets and log them without acting. */
+    @Value("${aether.agent.dry-run:false}")
+    private boolean dryRun;
+
+    /** -Daether.agent.auto-approve=true: skip the Safety Gate console prompt (logged). */
+    @Value("${aether.agent.auto-approve:false}")
+    private boolean autoApprove;
+
+    /** How long the target highlight is shown before a click/fill fires. */
+    private static final int HIGHLIGHT_MS = 300;
 
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
@@ -267,7 +280,7 @@ public class ExecutionLoopService {
                 String act    = action.getAction() == null ? "" : action.getAction().toLowerCase();
                 String status = action.getStepStatus();
                 System.out.println("🤖 [" + act.toUpperCase() + "] uid=" + action.getUid()
-                    + " value=" + action.getValue() + " status=" + status);
+                    + " value=" + displayValue(action.getUid(), elements, action.getValue()) + " status=" + status);
 
                 if ("complete".equals(act)) {
                     stepMetrics.markFinalVerification();
@@ -338,24 +351,50 @@ public class ExecutionLoopService {
                     continue;
                 }
 
-                // Safety gate: payment / final booking / order placement needs the user's OK
-                if (confirmSensitive && "click".equals(act)
-                        && isSensitiveLabel(resolveLabel(elements, action.getUid()))) {
+                // Dry run: show what the agent locked onto, without clicking/typing
+                if (dryRun && ("click".equals(act) || "fill".equals(act))) {
+                    DomElement dryTarget = findElement(action.getUid(), elements);
+                    if (!isVisionElement(dryTarget)) {
+                        try {
+                            getLocator(page, action.getUid()).scrollIntoViewIfNeeded(
+                                new Locator.ScrollIntoViewIfNeededOptions().setTimeout(2000));
+                        } catch (Exception ignored) {}
+                    }
+                    highlightTarget(page, dryTarget, action.getUid());
+                    String entry = "[DRY-RUN] " + act + ": " + resolveLabel(elements, action.getUid())
+                        + ("fill".equals(act)
+                            ? " = '" + displayValue(action.getUid(), elements, action.getValue()) + "'" : "");
+                    System.out.println("🧪 " + entry + " (not performed)");
+                    executionHistory.add(entry);
+                    lastResult = entry + " — not performed (dry-run mode)";
+                    consecutiveFailures = 0;
+                    continue;
+                }
+
+                // Safety gate: irreversible actions (payment, order, booking, account deletion,
+                // fund transfers) need the user's explicit OK
+                if (confirmSensitive && ("click".equals(act) || "press".equals(act))
+                        && isSensitiveLabel(safetyGateLabel(findElement(action.getUid(), elements)))) {
                     String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
-                    if (!askUser("About to click '" + label + "' (payment/booking/order). Allow?")) {
-                        System.out.println("🛑 Not confirmed — stopping before '" + label + "'.");
+                    if (autoApprove) {
+                        System.out.println("✅ Safety Gate auto-approved (aether.agent.auto-approve): '" + label + "'");
+                    } else if (!confirmSafetyGate(label)) {
+                        System.out.println("🛑 Not confirmed — stopping safely before '" + label + "'.");
+                        executionHistory.add("STOPPED at Safety Gate: " + label);
                         break;
                     }
                 }
 
                 // Loop guard: re-typing the same text into the same field never helps
                 if (isRepeatedFill(lastActionKey, act, action.getUid(), action.getValue())) {
-                    String msg = "REJECTED: you already typed '" + action.getValue() + "' into '"
+                    String msg = "REJECTED: you already typed '"
+                        + displayValue(action.getUid(), elements, action.getValue()) + "' into '"
                         + resolveLabel(elements, action.getUid())
                         + "'. Typing only filters the list — now click the matching suggestion"
                         + " (popup elements) or press Enter";
                     System.out.println("🚫 " + msg);
-                    executionHistory.add("REJECTED repeated fill: " + action.getValue());
+                    executionHistory.add("REJECTED repeated fill: "
+                        + displayValue(action.getUid(), elements, action.getValue()));
                     lastResult = msg;
                     consecutiveFailures++;
                     continue;
@@ -366,6 +405,9 @@ public class ExecutionLoopService {
                     String urlBefore = page.url();
                     snapshotEngine.startChangeTracking(page);
                     String verifyNote = executeAction(page, action, act, elements);
+                    // Never echo a password / card field's contents back to the LLM or logs
+                    if (SnapshotEngine.isSensitiveInput(findElement(action.getUid(), elements)) && !verifyNote.isBlank())
+                        verifyNote = "the field does not contain the typed value (contents redacted)";
                     page.waitForTimeout(ThreadLocalRandom.current().nextInt(900, 1600));
                     boolean pageChanged = activePage[0] != page   // new tab opened
                         || downloadComplete[0]
@@ -375,7 +417,8 @@ public class ExecutionLoopService {
                     String label = resolveLabel(elements, action.getUid());
                     String historyEntry = act + ": " + (
                         act.equals("navigate") ? action.getValue() :
-                        act.equals("fill")     ? label + " = '" + action.getValue() + "'" :
+                        act.equals("fill")     ? label + " = '"
+                                                 + displayValue(action.getUid(), elements, action.getValue()) + "'" :
                         act.equals("select")   ? label + " = '" + action.getValue() + "'" :
                         act.equals("press")    ? action.getValue() :
                         act.equals("scroll")   ? (label.isBlank() ? action.getValue() : "to " + label) :
@@ -504,17 +547,36 @@ public class ExecutionLoopService {
     private static final java.util.regex.Pattern SENSITIVE = java.util.regex.Pattern.compile(
         "(?i)\\b(pay|pay now|make payment|proceed to pay(ment)?|place (your )?order|buy now|purchase|"
         + "complete (purchase|booking|order)|confirm (and pay|booking|purchase|order|payment)|book now|"
-        + "continue to payment|checkout|submit payment)\\b");
+        + "continue to payment|checkout|submit payment|"
+        + "delete (my |your |the )?account|permanently delete|transfer (the )?funds)\\b");
 
-    /** True for buttons/links that spend money or finalise a booking/order. */
+    /** True for buttons/links whose action is irreversible: spending money, booking/ordering, deleting, transferring. */
     static boolean isSensitiveLabel(String label) {
         return label != null && SENSITIVE.matcher(label.replaceAll("\\s+", " ")).find();
     }
 
-    /** Asks on the console; anything but "yes"/"y" (incl. no console input) means no. */
-    private boolean askUser(String question) {
-        if (headless) return false;
-        System.out.println("\n🙋 " + question + " Type 'yes' and press Enter to allow:");
+    /** Everything the Safety Gate inspects on the target: visible text, aria-label and placeholder. */
+    static String safetyGateLabel(DomElement e) {
+        if (e == null) return "";
+        List<String> parts = new ArrayList<>();
+        for (String s : new String[] { e.getText(), e.getAriaLabel(), e.getPlaceholder() })
+            if (s != null && !s.isBlank()) parts.add(s);
+        return String.join(" | ", parts);
+    }
+
+    /** Value as it may appear in logs / history / LLM context: "[REDACTED]" for password and card fields. */
+    private static String displayValue(String uid, List<DomElement> elements, String value) {
+        return SnapshotEngine.isSensitiveInput(findElement(uid, elements)) ? SnapshotEngine.REDACTED : value;
+    }
+
+    /** Safety Gate console prompt; anything but "y"/"yes" (incl. headless / no console input) means no. */
+    private boolean confirmSafetyGate(String label) {
+        if (headless) {
+            System.out.println("⚠️ Safety Gate: '" + label + "' needs confirmation, but the run is headless.");
+            return false;
+        }
+        System.out.print("\n⚠️ Safety Gate: Confirm action on '" + label + "'? [y/N]: ");
+        System.out.flush();
         try {
             String answer = new java.io.BufferedReader(new java.io.InputStreamReader(System.in)).readLine();
             return answer != null && List.of("yes", "y").contains(answer.trim().toLowerCase());
@@ -587,6 +649,10 @@ public class ExecutionLoopService {
 
             case "click" -> {
                 Locator locator = getLocator(page, action.getUid());
+                try { // bring it on screen first so the highlight is visible
+                    locator.scrollIntoViewIfNeeded(new Locator.ScrollIntoViewIfNeededOptions().setTimeout(5000));
+                } catch (Exception ignored) {} // safeClick has its own fallbacks
+                highlightTarget(page, target, action.getUid());
                 safeClick(page, locator, action.getUid());
             }
 
@@ -617,6 +683,7 @@ public class ExecutionLoopService {
                 if (isTag(action.getUid(), elements, "select")) // native dropdown: choose, don't type
                     return selectOption(locator, action.getValue());
                 locator.scrollIntoViewIfNeeded();
+                highlightTarget(page, target, action.getUid());
                 // Click to focus, clear existing text, then type fresh
                 // This fixes the search box retaining "Spring Web" when filling "Lombok"
                 // React controlled inputs need selectAll then type — fill("") alone doesn't work
@@ -663,6 +730,7 @@ public class ExecutionLoopService {
             return "vision element has no coordinates";
         double x = el.getCenterX(), y = el.getCenterY();
         System.out.println("👁️  Vision " + act + " at (" + Math.round(x) + ", " + Math.round(y) + ")");
+        if ("click".equals(act) || "fill".equals(act)) highlightTarget(page, el, el.getUid());
 
         switch (act) {
             case "click" -> page.mouse().click(x, y);
@@ -700,6 +768,60 @@ public class ExecutionLoopService {
             default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
         }
         return "";
+    }
+
+    // ── Target highlight (visible in screen recordings) ──────────────────────
+
+    /**
+     * Draws a red outline (3px solid #FF3B30, offset 2px) over the target and waits
+     * {@link #HIGHLIGHT_MS} ms so recordings show what the agent locked onto right
+     * before acting. The outline is a click-through overlay box (pointer-events:none),
+     * not a style change on the element: SnapshotEngine's change tracker ignores it,
+     * so the highlight can never make an action look effective. It removes itself
+     * shortly after the action fires. Never throws.
+     */
+    private void highlightTarget(Page page, DomElement el, String uid) {
+        try {
+            Map<String, Object> arg = new HashMap<>();
+            if (isVisionElement(el)) {
+                if (el.getCenterX() == null || el.getCenterY() == null) return;
+                arg.put("x", el.getCenterX() - 20);
+                arg.put("y", el.getCenterY() - 14);
+                arg.put("w", 40);
+                arg.put("h", 28);
+            } else {
+                if (uid == null || uid.isBlank()) return;
+                arg.put("uid", uid);
+            }
+            Object shown = page.evaluate("""
+                a => {
+                    let r = a;
+                    if (a.uid) {
+                        const el = document.querySelector('[data-aether-id="' + a.uid + '"]');
+                        if (!el) return false;
+                        const b = el.getBoundingClientRect();
+                        if (!b.width || !b.height) return false;
+                        r = { x: b.left, y: b.top, w: b.width, h: b.height };
+                    }
+                    const old = document.getElementById('__aether_hl');
+                    if (old) old.remove();
+                    const box = document.createElement('div');
+                    box.id = '__aether_hl';
+                    Object.assign(box.style, {
+                        position: 'fixed', left: r.x + 'px', top: r.y + 'px',
+                        width: r.w + 'px', height: r.h + 'px', boxSizing: 'border-box',
+                        outline: '3px solid #FF3B30', outlineOffset: '2px',
+                        pointerEvents: 'none', zIndex: '2147483647', background: 'transparent'
+                    });
+                    (document.body || document.documentElement).appendChild(box);
+                    setTimeout(() => box.remove(), 800); // still visible when the click/fill fires
+                    return true;
+                }
+                """, arg);
+            if (Boolean.TRUE.equals(shown)) page.waitForTimeout(HIGHLIGHT_MS);
+        } catch (Exception ignored) {
+            // highlighting is cosmetic: never block the action
+        }
     }
 
     /** Reads the focused field back after a coordinate fill; "" if it matches or can't be read. */

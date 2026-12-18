@@ -108,6 +108,77 @@ class SnapshotEngineTest {
 		assertEquals(true, SnapshotEngine.shouldRunVision(120, -1)); // forced
 	}
 
+	@Test
+	void passwordAndCardFieldsAreRedacted() {
+		DomElement password = element("hunter2", false); // label fell back to the value
+		password.setTag("input");
+		password.setType("password");
+		password.setValue("hunter2");
+		SnapshotEngine.redactSensitive(password);
+		assertEquals("[REDACTED]", password.getValue());
+		assertEquals("[REDACTED]", password.getText());
+
+		DomElement card = element("Card number", false); // real label is kept
+		card.setTag("input");
+		card.setType("text");
+		card.setAutocomplete("cc-number");
+		card.setValue("4111 1111 1111 1111");
+		SnapshotEngine.redactSensitive(card);
+		assertEquals("[REDACTED]", card.getValue());
+		assertEquals("Card number", card.getText());
+
+		DomElement newPassword = element("New password", false);
+		newPassword.setAutocomplete("section-x NEW-PASSWORD");
+		assertEquals(true, SnapshotEngine.isSensitiveInput(newPassword));
+
+		DomElement search = element("Search", false);
+		search.setTag("input");
+		search.setType("search");
+		search.setValue("spring web");
+		SnapshotEngine.redactSensitive(search);
+		assertEquals("spring web", search.getValue()); // ordinary fields untouched
+	}
+
+	@Test
+	void embeddingRankingIsReusedOnlyWhenPageAndStepAreUnchanged() {
+		int[] calls = { 0 };
+		EmbeddingClient fake = new EmbeddingClient() {
+			@Override
+			public List<Integer> rankBySimilarity(String query, List<String> texts, int topK) {
+				calls[0]++;
+				List<Integer> idx = new java.util.ArrayList<>();
+				for (int i = 0; i < texts.size(); i++) idx.add(i);
+				return idx;
+			}
+		};
+		SnapshotEngine engine = new SnapshotEngine(fake, new VisionClient());
+		java.util.function.Supplier<List<DomElement>> page = () -> List.of(
+				centered(element("Search", false), 10, 10), centered(element("Login", false), 50, 10));
+
+		var m1 = new com.web_auto.self_test.model.RunMetrics().startStep(1);
+		List<DomElement> first = engine.rankWithCache(page.get(), "goal | step 1", m1);
+		assertEquals(1, calls[0]);
+		assertEquals(false, m1.isEmbeddingCached());
+
+		// identical snapshot (fresh objects, e.g. after a rejected action) + same step → cache hit
+		var m2 = new com.web_auto.self_test.model.RunMetrics().startStep(2);
+		List<DomElement> second = engine.rankWithCache(page.get(), "goal | step 1", m2);
+		assertEquals(1, calls[0]);
+		assertEquals(true, m2.isEmbeddingCached());
+		assertEquals(first, second);
+		assertEquals(true, m2.formatLine().contains("Embed: cached"), m2.formatLine());
+
+		// a changed field value is a miss
+		List<DomElement> changed = page.get();
+		changed.get(0).setValue("typed");
+		engine.rankWithCache(changed, "goal | step 1", null);
+		assertEquals(2, calls[0]);
+
+		// same page but the plan moved to another step is a miss
+		engine.rankWithCache(changed, "goal | step 2", null);
+		assertEquals(3, calls[0]);
+	}
+
 	private static DomElement centered(DomElement e, double x, double y) {
 		e.setCenterX(x);
 		e.setCenterY(y);

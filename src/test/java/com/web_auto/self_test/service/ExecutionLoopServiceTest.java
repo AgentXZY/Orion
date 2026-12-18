@@ -132,6 +132,30 @@ class ExecutionLoopServiceTest {
 	}
 
 	@Test
+	void safetyGateCatchesIrreversibleActionsCaseInsensitively() {
+		for (String s : java.util.List.of("PAY NOW", "Complete Purchase", "place order", "Confirm booking",
+				"Delete account", "Delete my account", "Permanently delete", "permanently  delete project",
+				"Transfer funds", "TRANSFER THE FUNDS"))
+			assertTrue(ExecutionLoopService.isSensitiveLabel(s), s);
+		for (String s : java.util.List.of("Account settings", "Delete draft", "Funds overview", "Transfer history",
+				"Search", "Add Web"))
+			assertFalse(ExecutionLoopService.isSensitiveLabel(s), s);
+	}
+
+	@Test
+	void safetyGateInspectsTextAriaLabelAndPlaceholder() {
+		var iconButton = new com.web_auto.self_test.model.DomElement();
+		iconButton.setText("→");
+		iconButton.setAriaLabel("Transfer funds");
+		assertTrue(ExecutionLoopService.isSensitiveLabel(ExecutionLoopService.safetyGateLabel(iconButton)));
+
+		var harmless = new com.web_auto.self_test.model.DomElement();
+		harmless.setText("Next");
+		assertFalse(ExecutionLoopService.isSensitiveLabel(ExecutionLoopService.safetyGateLabel(harmless)));
+		assertTrue(ExecutionLoopService.safetyGateLabel(null).isEmpty());
+	}
+
+	@Test
 	void scrollThatDidNotMoveIsIneffective() {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));
