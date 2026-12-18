@@ -200,4 +200,24 @@ class ExecutionLoopServiceTest {
 		double worstCase = 4 * ExecutionLoopService.CLICK_TIMEOUT_MS + ExecutionLoopService.FORCE_CLICK_TIMEOUT_MS;
 		assertTrue(worstCase <= 15000, "click budget too large: " + worstCase);
 	}
+
+	@Test
+	void hudBadgeComesFromPlanStep() {
+		assertTrue(ExecutionLoopService.hudBadge("Step 2/9: Add Spring Web").equals("Step 2/9"));
+		assertTrue(ExecutionLoopService.hudBadge("Plan complete — awaiting verification of the goal").equals("Done"));
+		assertTrue(ExecutionLoopService.hudBadge("No plan").isEmpty());
+		assertTrue(ExecutionLoopService.hudBadge(null).isEmpty());
+	}
+
+	@Test
+	void hudActionTextIsShortAndHumanReadable() {
+		assertTrue(ExecutionLoopService.hudActionText("fill", "Group", "vinam.test", "Step 3/9: Set Group")
+			.equals("Filling Group → vinam.test"));
+		assertTrue(ExecutionLoopService.hudActionText("click", "Spring Web | Build web apps", "",
+			"Step 5/9: Add Spring Web dependency").equals("Adding Spring Web…"));
+		assertTrue(ExecutionLoopService.hudActionText("scroll", "", "down", "Step 1/2: x").equals("Scrolling down…"));
+		assertTrue(ExecutionLoopService.hudActionText("click", "Generate", "", "Step 9/9: Click Generate")
+			.equals("Clicking Generate…"));
+		assertTrue(ExecutionLoopService.hudActionText("fill", "x".repeat(80), "y", "").length() < 60);
+	}
 }

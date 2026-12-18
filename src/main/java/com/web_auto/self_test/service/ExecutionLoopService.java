@@ -64,6 +64,10 @@ public class ExecutionLoopService {
     @Value("${aether.agent.auto-approve:false}")
     private boolean autoApprove;
 
+    /** On-screen agent HUD + cursor overlay (cosmetic; -Daether.agent.hud=false turns it off). */
+    @Value("${aether.agent.hud:true}")
+    private boolean hudEnabled = true;
+
     /** Pre-flight blocks per run before a terminal click is allowed anyway (never loops). */
     @Value("${aether.agent.preflight-max-retries:2}")
     private int preflightMaxRetries = 2;
@@ -74,6 +78,10 @@ public class ExecutionLoopService {
     // that is listed but not actionable stalled a step for ~30s before the fallbacks ran.
     static final double CLICK_TIMEOUT_MS = 3000;
     static final double FORCE_CLICK_TIMEOUT_MS = 2000;
+    /** Pause after starting a cursor glide so recordings show it reach the target (HUD on only). */
+    private static final int CURSOR_GLIDE_MS = 380;
+    // Last cursor position, carried across navigations so the cursor resumes where it was
+    private double cursorX = -1, cursorY = -1;
 
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
@@ -112,6 +120,8 @@ public class ExecutionLoopService {
 
         // Reset planner state so each run starts fresh
         llmClient.resetPlan();
+        cursorX = -1;
+        cursorY = -1;
 
         List<String> executionHistory = new ArrayList<>();
 
@@ -160,6 +170,7 @@ public class ExecutionLoopService {
 
             // ── Bootstrap: planner picks the start URL and the initial plan ──
             // (no snapshot/embedding of about:blank)
+            hudStatus(page, "Planning…");
             long plannerStart = System.nanoTime();
             String startUrl = llmClient.plan(goal, "", "", List.of(), executionHistory, null);
             metrics.recordPlanner(plannerStart, System.nanoTime());
@@ -208,9 +219,11 @@ public class ExecutionLoopService {
                 String currentUrl = page.url();
                 System.out.println("\n━━━ [STEP " + step + " | " + currentUrl + "] ━━━━━━━━━━━━━━━━━━━");
                 System.out.println("📋 " + llmClient.getCurrentPlanStep());
+                hudStatus(page, "Reading page…"); // also re-injects the overlay after a navigation
 
                 // Login / CAPTCHA: hand over to the human instead of automating credentials
                 if (snapshotEngine.isAuthWall(page)) {
+                    hudStatus(page, "Waiting for you to sign in…");
                     if (!waitForHuman(page)) {
                         System.out.println("🛑 Sign-in/verification was not completed — stopping.");
                         break;
@@ -241,6 +254,7 @@ public class ExecutionLoopService {
                     if (replans < maxReplans) {
                         replans++;
                         System.out.println("🔁 Replanning (" + replans + "/" + maxReplans + "): " + replanReason);
+                        hudStatus(page, "Replanning…");
                         long replanStart = System.nanoTime();
                         try {
                             String url = llmClient.plan(goal, currentUrl, pageState, elements,
@@ -271,6 +285,7 @@ public class ExecutionLoopService {
 
                 // ── Executor ────────────────────────────────────────────────
                 AgentAction action;
+                hudStatus(page, "Thinking…");
                 long executorStart = System.nanoTime();
                 try {
                     action = llmClient.getNextAction(goal, currentUrl, pageState, elements,
@@ -293,6 +308,7 @@ public class ExecutionLoopService {
 
                 if ("complete".equals(act)) {
                     stepMetrics.markFinalVerification();
+                    hudStatus(page, "Goal complete ✓");
                     System.out.println("🎯 Task complete in " + step + " steps!");
                     break;
                 }
@@ -301,11 +317,13 @@ public class ExecutionLoopService {
                     pendingReplanReason = "Executor blocked on '" + llmClient.getCurrentPlanStep() + "': "
                         + (action.getReasoning() == null ? "no reason given" : action.getReasoning());
                     executionHistory.add("BLOCKED: " + llmClient.getCurrentPlanStep());
+                    hudStatus(page, "Blocked — replanning…");
                     continue;
                 }
 
                 if ("none".equals(act) || AgentAction.STATUS_ALREADY_DONE.equals(status)) {
                     String done = llmClient.getCurrentPlanStep();
+                    hudStatus(page, "Already done ✓");
                     llmClient.advancePlanStep();
                     executionHistory.add("verified: " + done);
                     lastResult = "Step judged already achieved: " + done;
@@ -366,6 +384,7 @@ public class ExecutionLoopService {
                         && isTerminalAction(safetyGateLabel(findElement(action.getUid(), elements)))) {
                     String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
                     System.out.println("[PRE-FLIGHT] Checking goal before clicking '" + label + "'");
+                    hudStatus(page, "Pre-flight checking…");
                     LlmClient.PreflightResult verdict = null;
                     long preflightStart = System.nanoTime();
                     try {
@@ -390,6 +409,7 @@ public class ExecutionLoopService {
                                     System.out.println("🛫 " + msg + " (" + preflightBlocks + "/"
                                         + preflightMaxRetries + ")");
                                     executionHistory.add("PRE-FLIGHT BLOCKED: " + label + " — missing: " + missing);
+                                    hudStatus(page, "Pre-flight blocked — missing: " + missing);
                                     lastResult = msg + ". Add the missing items before clicking it.";
                                     pendingReplanReason = msg + ". Plan only the steps that add/fix these, then click '"
                                         + label + "' again.";
@@ -411,7 +431,9 @@ public class ExecutionLoopService {
                                 new Locator.ScrollIntoViewIfNeededOptions().setTimeout(2000));
                         } catch (Exception ignored) {}
                     }
-                    highlightTarget(page, dryTarget, action.getUid());
+                    hudStatus(page, "[Dry run] " + hudActionText(act, resolveLabel(elements, action.getUid()),
+                        displayValue(action.getUid(), elements, action.getValue()), llmClient.getCurrentPlanStep()));
+                    highlightTarget(page, dryTarget, action.getUid(), "click".equals(act) ? "hand" : "arrow");
                     String entry = "[DRY-RUN] " + act + ": " + resolveLabel(elements, action.getUid())
                         + ("fill".equals(act)
                             ? " = '" + displayValue(action.getUid(), elements, action.getValue()) + "'" : "");
@@ -429,7 +451,7 @@ public class ExecutionLoopService {
                     String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
                     if (autoApprove) {
                         System.out.println("✅ Safety Gate auto-approved (aether.agent.auto-approve): '" + label + "'");
-                    } else if (!confirmSafetyGate(label)) {
+                    } else if (!confirmSafetyGate(page, label)) {
                         System.out.println("🛑 Not confirmed — stopping safely before '" + label + "'.");
                         executionHistory.add("STOPPED at Safety Gate: " + label);
                         break;
@@ -454,6 +476,8 @@ public class ExecutionLoopService {
                 long actionStart = System.nanoTime();
                 try {
                     String urlBefore = page.url();
+                    hudStatus(page, hudActionText(act, resolveLabel(elements, action.getUid()),
+                        displayValue(action.getUid(), elements, action.getValue()), llmClient.getCurrentPlanStep()));
                     snapshotEngine.startChangeTracking(page);
                     String verifyNote = executeAction(page, action, act, elements);
                     // Never echo a password / card field's contents back to the LLM or logs
@@ -655,7 +679,8 @@ public class ExecutionLoopService {
     }
 
     /** Safety Gate console prompt; anything but "y"/"yes" (incl. headless / no console input) means no. */
-    private boolean confirmSafetyGate(String label) {
+    private boolean confirmSafetyGate(Page page, String label) {
+        hudStatus(page, "Waiting for your confirmation…");
         if (headless) {
             System.out.println("⚠️ Safety Gate: '" + label + "' needs confirmation, but the run is headless.");
             return false;
@@ -738,8 +763,10 @@ public class ExecutionLoopService {
                     locator.scrollIntoViewIfNeeded(
                         new Locator.ScrollIntoViewIfNeededOptions().setTimeout(CLICK_TIMEOUT_MS));
                 } catch (Exception ignored) {} // safeClick has its own fallbacks
-                highlightTarget(page, target, action.getUid());
+                highlightTarget(page, target, action.getUid(), "hand");
+                hudOp(page, "ripple");
                 safeClick(page, locator, action.getUid());
+                hudOp(page, "arrow");
             }
 
             case "select" -> {
@@ -747,21 +774,32 @@ public class ExecutionLoopService {
             }
 
             case "scroll" -> {
-                if (action.getUid() != null && !action.getUid().isBlank()) {
-                    getLocator(page, action.getUid()).scrollIntoViewIfNeeded();
-                } else {
-                    boolean up = action.getValue() != null && action.getValue().toLowerCase().contains("up");
-                    Object moved = page.evaluate("""
-                        dy => { const before = window.scrollY;
-                                window.scrollBy(0, dy * window.innerHeight * 0.8);
-                                return Math.abs(window.scrollY - before) > 2; }
-                        """, up ? -1 : 1);
+                boolean byUid = action.getUid() != null && !action.getUid().isBlank();
+                Map<String, Object> mode = new HashMap<>();
+                mode.put("op", "scroll");
+                if (byUid) mode.put("uid", action.getUid());
+                else mode.put("dir", action.getValue() != null && action.getValue().toLowerCase().contains("up")
+                    ? "up" : "down");
+                hud(page, mode);
+                try {
+                    if (byUid) {
+                        getLocator(page, action.getUid()).scrollIntoViewIfNeeded();
+                    } else {
+                        boolean up = action.getValue() != null && action.getValue().toLowerCase().contains("up");
+                        Object moved = page.evaluate("""
+                            dy => { const before = window.scrollY;
+                                    window.scrollBy(0, dy * window.innerHeight * 0.8);
+                                    return Math.abs(window.scrollY - before) > 2; }
+                            """, up ? -1 : 1);
+                        page.waitForTimeout(400);
+                        if (!Boolean.TRUE.equals(moved))
+                            return "the page did not move (already at the " + (up ? "top" : "bottom")
+                                + "). Scrolling will not reveal it — use \"target\" with the element's text, or replan";
+                    }
                     page.waitForTimeout(400);
-                    if (!Boolean.TRUE.equals(moved))
-                        return "the page did not move (already at the " + (up ? "top" : "bottom")
-                            + "). Scrolling will not reveal it — use \"target\" with the element's text, or replan";
+                } finally {
+                    hudOp(page, "arrow");
                 }
-                page.waitForTimeout(400);
             }
 
             case "fill" -> {
@@ -769,7 +807,7 @@ public class ExecutionLoopService {
                 if (isTag(action.getUid(), elements, "select")) // native dropdown: choose, don't type
                     return selectOption(locator, action.getValue());
                 locator.scrollIntoViewIfNeeded();
-                highlightTarget(page, target, action.getUid());
+                highlightTarget(page, target, action.getUid(), "arrow");
                 // Click to focus, clear existing text, then type fresh
                 // This fixes the search box retaining "Spring Web" when filling "Lombok"
                 // React controlled inputs need selectAll then type — fill("") alone doesn't work
@@ -822,10 +860,14 @@ public class ExecutionLoopService {
         double[] pt = visionViewportPoint(page, el);
         double x = pt[0], y = pt[1];
         System.out.println("👁️  Vision " + act + " at (" + Math.round(x) + ", " + Math.round(y) + ")");
-        if ("click".equals(act) || "fill".equals(act)) highlightPoint(page, x, y);
+        if ("click".equals(act) || "fill".equals(act)) highlightPoint(page, x, y, "click".equals(act) ? "hand" : "arrow");
 
         switch (act) {
-            case "click" -> page.mouse().click(x, y);
+            case "click" -> {
+                hudOp(page, "ripple");
+                page.mouse().click(x, y);
+                hudOp(page, "arrow");
+            }
 
             case "fill" -> {
                 String value = action.getValue() == null ? "" : action.getValue();
@@ -868,27 +910,27 @@ public class ExecutionLoopService {
      * so the highlight can never make an action look effective. It removes itself
      * shortly after the action fires. Never throws.
      */
-    private void highlightTarget(Page page, DomElement el, String uid) {
+    private void highlightTarget(Page page, DomElement el, String uid, String cursorMode) {
         if (isVisionElement(el)) {
             if (el.getCenterX() == null || el.getCenterY() == null) return;
             double[] pt = visionViewportPoint(page, el); // scrolls a swept detection into view
-            highlightPoint(page, pt[0], pt[1]);
+            highlightPoint(page, pt[0], pt[1], cursorMode);
             return;
         }
         if (uid == null || uid.isBlank()) return;
         Map<String, Object> arg = new HashMap<>();
         arg.put("uid", uid);
-        drawHighlight(page, arg);
+        drawHighlight(page, arg, cursorMode);
     }
 
     /** Highlight box centered on a viewport point (vision targets). */
-    private void highlightPoint(Page page, double x, double y) {
+    private void highlightPoint(Page page, double x, double y, String cursorMode) {
         Map<String, Object> arg = new HashMap<>();
         arg.put("x", x - 20);
         arg.put("y", y - 14);
         arg.put("w", 40);
         arg.put("h", 28);
-        drawHighlight(page, arg);
+        drawHighlight(page, arg, cursorMode);
     }
 
     /**
@@ -916,7 +958,12 @@ public class ExecutionLoopService {
         }
     }
 
-    private void drawHighlight(Page page, Map<String, Object> arg) {
+    private void drawHighlight(Page page, Map<String, Object> arg, String cursorMode) {
+        // Glide the HUD cursor to the target's viewport center first (same box the outline uses)
+        Map<String, Object> move = new HashMap<>(arg);
+        move.put("op", "move");
+        move.put("mode", cursorMode);
+        if (hud(page, move) != null) page.waitForTimeout(CURSOR_GLIDE_MS);
         try {
             Object shown = page.evaluate("""
                 a => {
@@ -947,6 +994,344 @@ public class ExecutionLoopService {
         } catch (Exception ignored) {
             // highlighting is cosmetic: never block the action
         }
+    }
+
+    // ── Agent HUD + cursor overlay (Mirage Amber) ────────────────────────────
+
+    /**
+     * Installs (idempotently) and drives {@code #aether-overlay-root}: a bottom-center smoked-glass
+     * status pill and a 3-mode cursor (arrow / hand / scroll capsule) with a trail dot. The root is
+     * click-through (pointer-events:none) and its contents live in a closed shadow root, so page
+     * scripts, SnapshotEngine queries and getByText never see them; SnapshotEngine additionally
+     * skips the root explicitly, ignores it in the change tracker and hides it in Mirage screenshots.
+     * Every call re-injects the overlay if a navigation or SPA re-render removed it.
+     * Returns the cursor position [x, y], or null when nothing was drawn.
+     */
+    private static final String HUD_JS = """
+a => {
+    try {
+        if (window.top !== window) return null;          // top frame only
+        const ID = 'aether-overlay-root';
+        let api = window.__aetherHud;
+        if (!api || !api.host.isConnected || document.getElementById(ID) !== api.host) {
+            const parent = document.body || document.documentElement;
+            if (!parent) return null;
+            const stale = document.getElementById(ID);
+            if (stale) stale.remove();
+
+            const host = document.createElement('div');
+            host.id = ID;
+            host.setAttribute('data-aether-ignore', 'true');
+            host.setAttribute('aria-hidden', 'true');
+            host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:visible;'
+                + 'pointer-events:none;z-index:2147483647;'
+                + '--aether-grad-from:#fbbf24;--aether-grad-to:#ea580c;--aether-accent:#f59e0b;'
+                + '--aether-stroke:#fffbeb;--aether-glow:rgba(245,158,11,0.50);';
+            // Closed shadow root: page scripts, querySelectorAll, getByText and the page-change
+            // MutationObserver cannot see inside it
+            const root = host.attachShadow({ mode: 'closed' });
+
+            const css = `
+                * { box-sizing: border-box; }
+                .hud { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+                    display: flex; align-items: center; gap: 10px; max-width: min(720px, calc(100vw - 32px));
+                    padding: 9px 16px 9px 12px; border-radius: 999px; pointer-events: none;
+                    background: linear-gradient(135deg, rgba(15, 23, 42, 0.80), rgba(15, 23, 42, 0.68));
+                    -webkit-backdrop-filter: blur(16px) saturate(160%);
+                    backdrop-filter: url(#aether-glass-refract) blur(16px) saturate(160%);
+                    border: 1px solid rgba(255, 255, 255, 0.20);
+                    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+                    font: 500 14px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+                    color: #f8fafc; -webkit-font-smoothing: antialiased; letter-spacing: 0.1px;
+                    opacity: 0; transition: opacity 300ms ease; }
+                .hud.on { opacity: 1; }
+                .dot { flex: none; width: 8px; height: 8px; border-radius: 50%;
+                    background: var(--aether-accent); animation: aether-pulse 1.6s ease-out infinite; }
+                @keyframes aether-pulse {
+                    0%   { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.60); }
+                    70%  { box-shadow: 0 0 0 8px rgba(245, 158, 11, 0); }
+                    100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); } }
+                .badge { flex: none; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+                    color: #fef3c7; background: rgba(245, 158, 11, 0.22); border: 1px solid rgba(251, 191, 36, 0.45); }
+                .badge:empty { display: none; }
+                .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity 160ms ease; }
+                .text.swap { opacity: 0; }
+
+                .cursor, .trail { position: fixed; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
+                .cursor { transition: transform 560ms cubic-bezier(0.22, 1, 0.36, 1); }
+                .trail { transition: transform 720ms ease; }
+                .trail::before { content: ""; position: absolute; left: -4px; top: -4px; width: 8px; height: 8px;
+                    border-radius: 50%; opacity: 0.6;
+                    background: linear-gradient(135deg, var(--aether-grad-from), var(--aether-grad-to));
+                    box-shadow: 0 0 6px var(--aether-glow), 0 1px 2px rgba(0, 0, 0, 0.35); }
+                .hidden { opacity: 0 !important; }
+
+                .m { position: absolute; opacity: 0; transform: scale(1.15, 0.32);
+                    filter: blur(4px) drop-shadow(0 0 6px var(--aether-glow)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45));
+                    transition: opacity 180ms ease-in, transform 180ms ease-in, filter 180ms ease-in; }
+                .m.active { opacity: 1; transform: scale(1);
+                    filter: blur(0px) drop-shadow(0 0 6px var(--aether-glow)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45));
+                    transition: opacity 420ms ease-out 60ms, transform 420ms cubic-bezier(0.34, 1.56, 0.64, 1) 60ms,
+                                filter 420ms ease-out 60ms; }
+                .arrow { left: -3px; top: -2.5px; transform-origin: 3px 2.5px; }
+                .hand  { left: -9.5px; top: -1.5px; transform-origin: 9.5px 1.5px; }
+                .capsule { left: -11px; top: -24px; width: 22px; height: 48px; border-radius: 11px;
+                    transform-origin: 11px 24px; overflow: hidden;
+                    background: linear-gradient(180deg, rgba(15, 23, 42, 0.72), rgba(15, 23, 42, 0.56));
+                    border: 1.5px solid var(--aether-stroke);
+                    -webkit-backdrop-filter: blur(8px) saturate(150%); backdrop-filter: blur(8px) saturate(150%); }
+                .orb { position: absolute; left: 50%; top: 6px; width: 8px; height: 8px; margin-left: -4px;
+                    border-radius: 50%; background: radial-gradient(circle at 35% 35%, #fde68a, var(--aether-accent) 55%, var(--aether-grad-to));
+                    box-shadow: 0 0 8px var(--aether-glow); opacity: 0.3; }
+                .capsule.active .orb { animation: aether-orb-down 900ms cubic-bezier(0.45, 0, 0.55, 1) 180ms infinite; }
+                .capsule.active[data-dir="up"] .orb { animation-name: aether-orb-up; }
+                @keyframes aether-orb-down { 0% { transform: translateY(0); opacity: 0.25; } 30% { opacity: 1; }
+                    100% { transform: translateY(26px); opacity: 0.25; } }
+                @keyframes aether-orb-up { 0% { transform: translateY(26px); opacity: 0.25; } 30% { opacity: 1; }
+                    100% { transform: translateY(0); opacity: 0.25; } }
+
+                .ripple { position: fixed; width: 0; height: 0; }
+                .ripple::before { content: ""; position: absolute; left: -22px; top: -22px; width: 44px; height: 44px;
+                    border-radius: 50%; border: 2px solid var(--aether-accent);
+                    background: radial-gradient(circle, rgba(245, 158, 11, 0.28), rgba(245, 158, 11, 0) 70%);
+                    box-shadow: 0 0 10px var(--aether-glow);
+                    animation: aether-ripple 560ms cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+                @keyframes aether-ripple { from { transform: scale(0.2); opacity: 1; } to { transform: scale(1.35); opacity: 0; } }
+            `;
+            try {
+                const sheet = new CSSStyleSheet();      // CSSOM: allowed under strict style-src CSP
+                sheet.replaceSync(css);
+                root.adoptedStyleSheets = [sheet];
+            } catch (e) {
+                const style = document.createElement('style');
+                style.textContent = css;
+                root.appendChild(style);
+            }
+
+            // DOM built without innerHTML (Trusted Types pages reject it)
+            const SVG = 'http://www.w3.org/2000/svg';
+            const el = (tag, cls, attrs, ns) => {
+                const n = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
+                if (cls) n.setAttribute('class', cls);
+                if (attrs) for (const k in attrs) n.setAttribute(k, attrs[k]);
+                return n;
+            };
+            const grad = (id) => {
+                const g = el('linearGradient', null, { id: id, x1: '0', y1: '0', x2: '1', y2: '1' }, SVG);
+                g.appendChild(el('stop', null, { offset: '0', 'stop-color': '#fbbf24' }, SVG));
+                g.appendChild(el('stop', null, { offset: '1', 'stop-color': '#ea580c' }, SVG));
+                return g;
+            };
+
+            // Hidden refraction filter for the HUD glass
+            const fsvg = el('svg', null, { width: '0', height: '0', style: 'position:absolute' }, SVG);
+            const filter = el('filter', null, { id: 'aether-glass-refract', x: '0', y: '0', width: '100%', height: '100%' }, SVG);
+            filter.appendChild(el('feTurbulence', null, { type: 'fractalNoise', baseFrequency: '0.012 0.03',
+                numOctaves: '2', seed: '7', result: 'noise' }, SVG));
+            filter.appendChild(el('feDisplacementMap', null, { in: 'SourceGraphic', in2: 'noise', scale: '14',
+                xChannelSelector: 'R', yChannelSelector: 'G' }, SVG));
+            const defs = el('defs', null, null, SVG);
+            defs.appendChild(filter);
+            fsvg.appendChild(defs);
+            root.appendChild(fsvg);
+
+            const hud = el('div', 'hud');
+            const badge = el('span', 'badge');
+            const text = el('span', 'text');
+            hud.appendChild(el('span', 'dot'));
+            hud.appendChild(badge);
+            hud.appendChild(text);
+
+            const shapeSvg = (cls, gid, d) => {
+                const s = el('svg', 'm ' + cls, { width: '24', height: '24', viewBox: '0 0 24 24' }, SVG);
+                const defs2 = el('defs', null, null, SVG);
+                defs2.appendChild(grad(gid));
+                s.appendChild(defs2);
+                s.appendChild(el('path', null, { d: d, fill: 'url(#' + gid + ')', stroke: '#fffbeb',
+                    'stroke-width': '1.4', 'stroke-linejoin': 'round' }, SVG));
+                return s;
+            };
+            const arrow = shapeSvg('arrow', 'aether-g-arrow',
+                'M3 2.9C3 2.3 3.6 1.9 4.1 2.2L20 11.7C20.6 12.1 20.4 13 19.7 13.1L13.6 14.2C13.2 14.3 12.9 14.5 '
+                + '12.7 14.9L9.9 20.6C9.6 21.2 8.7 21.1 8.6 20.4Z');
+            const hand = shapeSvg('hand', 'aether-g-hand',
+                'M9.5 1.5C10.6 1.5 11.5 2.4 11.5 3.5V9.7L12.1 9.6C13.1 9.4 14.1 10 14.4 10.9L14.5 11.2L15 11.1'
+                + 'C16 10.9 17 11.5 17.3 12.5L17.4 12.7L17.8 12.6C18.9 12.5 19.9 13.3 20 14.4L20.4 18'
+                + 'C20.7 20.9 19.1 22.6 16.4 22.6H12.8C11 22.6 9.4 21.7 8.4 20.2L4.3 15.6C3.7 14.8 3.8 13.6 '
+                + '4.6 13C5.4 12.4 6.5 12.5 7.2 13.2L7.5 13.5V3.5C7.5 2.4 8.4 1.5 9.5 1.5Z');
+            const capsule = el('div', 'm capsule', { 'data-dir': 'down' });
+            capsule.appendChild(el('div', 'orb'));
+
+            const cursor = el('div', 'cursor hidden');
+            cursor.appendChild(arrow);
+            cursor.appendChild(hand);
+            cursor.appendChild(capsule);
+            const trail = el('div', 'trail hidden');
+            root.appendChild(trail);
+            root.appendChild(cursor);
+            root.appendChild(hud);
+            parent.appendChild(host);
+
+            const shapes = { arrow: arrow, hand: hand, scroll: capsule };
+            api = {
+                host: host, x: 0, y: 0, mode: '',
+                place(x, y, instant) {
+                    api.x = x; api.y = y;
+                    const t = 'translate3d(' + x + 'px,' + y + 'px,0)';
+                    for (const n of [cursor, trail]) {
+                        if (instant) n.style.transition = 'none';
+                        n.style.transform = t;
+                        if (instant) { void n.offsetWidth; n.style.transition = ''; }
+                        n.classList.remove('hidden');
+                    }
+                },
+                setMode(m, dir) {
+                    if (!shapes[m]) m = 'arrow';
+                    if (m === 'scroll') capsule.setAttribute('data-dir', dir === 'up' ? 'up' : 'down');
+                    if (m === api.mode) return;
+                    api.mode = m;
+                    for (const k in shapes) shapes[k].classList.toggle('active', k === m);
+                },
+                status(t, b) {
+                    hud.classList.add('on');
+                    badge.textContent = b || '';
+                    t = t || '';
+                    if (text.textContent === t) return;
+                    text.classList.add('swap');
+                    setTimeout(() => { text.textContent = t; text.classList.remove('swap'); }, 150);
+                },
+                ripple() {
+                    const r = el('div', 'ripple');
+                    r.style.transform = 'translate3d(' + api.x + 'px,' + api.y + 'px,0)';
+                    root.appendChild(r);
+                    setTimeout(() => r.remove(), 700);
+                }
+            };
+            Object.defineProperty(window, '__aetherHud', { value: api, configurable: true, writable: true, enumerable: false });
+            // Start where the cursor was on the previous page (or low-center) without gliding
+            const sx = a.lastX >= 0 ? Math.min(a.lastX, innerWidth - 4) : innerWidth / 2;
+            const sy = a.lastY >= 0 ? Math.min(a.lastY, innerHeight - 4) : innerHeight * 0.62;
+            api.place(sx, sy, true);
+            api.setMode('arrow');
+        }
+
+        const center = uid => {
+            const t = document.querySelector('[data-aether-id="' + uid + '"]');
+            if (!t) return null;
+            const r = t.getBoundingClientRect();
+            if (!r.width || !r.height) return null;
+            return [r.left + r.width / 2, r.top + r.height / 2];
+        };
+        switch (a.op) {
+            case 'status': api.status(a.text, a.badge); break;
+            case 'move': {
+                let p = a.uid ? center(a.uid) : [a.x + (a.w || 0) / 2, a.y + (a.h || 0) / 2];
+                if (!p || !isFinite(p[0]) || !isFinite(p[1])) return null;
+                p = [Math.max(0, Math.min(innerWidth - 1, p[0])), Math.max(0, Math.min(innerHeight - 1, p[1]))];
+                api.setMode(a.mode);
+                api.place(p[0], p[1], false);
+                break;
+            }
+            case 'ripple': api.ripple(); break;
+            case 'scroll': {
+                let dir = a.dir;
+                if (a.uid) { const p = center(a.uid); dir = p && p[1] < 0 ? 'up' : 'down'; }
+                api.setMode('scroll', dir);
+                break;
+            }
+            default: api.setMode('arrow');
+        }
+        return [api.x, api.y];
+    } catch (e) {
+        return null; // restricted page (PDF viewer, chrome://, CSP oddities): the HUD is cosmetic
+    }
+}
+        """;
+
+    /** Runs one HUD op ({@code op}: status | move | ripple | scroll | arrow). Never throws. */
+    private Object hud(Page page, Map<String, Object> arg) {
+        if (!hudEnabled || page == null) return null;
+        try {
+            if (page.isClosed()) return null;
+            arg.put("lastX", cursorX);
+            arg.put("lastY", cursorY);
+            Object r = page.evaluate(HUD_JS, arg);
+            if (r instanceof List<?> xy && xy.size() == 2
+                    && xy.get(0) instanceof Number nx && xy.get(1) instanceof Number ny) {
+                cursorX = nx.doubleValue();
+                cursorY = ny.doubleValue();
+            }
+            return r;
+        } catch (Exception ignored) {
+            return null; // about:blank, PDFs, mid-navigation: cosmetic only, never abort the run
+        }
+    }
+
+    private void hudOp(Page page, String op) {
+        Map<String, Object> arg = new HashMap<>();
+        arg.put("op", op);
+        hud(page, arg);
+    }
+
+    /** Updates the HUD text and the step badge (from the current plan step). */
+    private void hudStatus(Page page, String text) {
+        Map<String, Object> arg = new HashMap<>();
+        arg.put("op", "status");
+        arg.put("text", text);
+        arg.put("badge", hudBadge(llmClient.getCurrentPlanStep()));
+        hud(page, arg);
+    }
+
+    private static final java.util.regex.Pattern PLAN_STEP_PREFIX =
+        java.util.regex.Pattern.compile("^Step (\\d+)/(\\d+):?\\s*");
+
+    /** "Step 2/9: Add Spring Web" → "Step 2/9"; "Done" once the plan is exhausted; else "". */
+    static String hudBadge(String planStep) {
+        if (planStep == null) return "";
+        var m = PLAN_STEP_PREFIX.matcher(planStep);
+        if (m.find()) return "Step " + m.group(1) + "/" + m.group(2);
+        return planStep.startsWith("Plan complete") ? "Done" : "";
+    }
+
+    /** Short human status for an action, e.g. "Filling Group → vinam.test", "Adding Spring Web…". */
+    static String hudActionText(String act, String label, String value, String planStep) {
+        String l = clip(label == null ? "" : label.split(" \\| ")[0], 40);
+        String v = clip(value == null ? "" : value, 32);
+        return switch (act == null ? "" : act) {
+            case "fill"     -> "Filling " + (l.isBlank() ? "field" : l) + " → " + v;
+            case "click"    -> clickVerb(planStep) + " " + (l.isBlank() ? "element" : l) + "…";
+            case "select"   -> "Selecting " + v + (l.isBlank() ? "" : " in " + l);
+            case "press"    -> "Pressing " + (v.isBlank() ? "Enter" : v);
+            case "scroll"   -> !l.isBlank() ? "Scrolling to " + l + "…"
+                               : "Scrolling " + (v.toLowerCase().contains("up") ? "up" : "down") + "…";
+            case "navigate" -> "Opening " + hostOf(value) + "…";
+            default         -> "Working…";
+        };
+    }
+
+    /** Verb for a click from the plan step's first word: "Add Spring Web" → "Adding". */
+    private static String clickVerb(String planStep) {
+        String s = planStep == null ? "" : PLAN_STEP_PREFIX.matcher(planStep).replaceFirst("").trim();
+        String first = s.isEmpty() ? "" : s.split("\\s+")[0].toLowerCase();
+        return switch (first) {
+            case "add"    -> "Adding";
+            case "select" -> "Selecting";
+            case "choose" -> "Choosing";
+            case "open"   -> "Opening";
+            case "expand" -> "Expanding";
+            case "toggle" -> "Toggling";
+            default       -> "Clicking";
+        };
+    }
+
+    private static String hostOf(String url) {
+        try { String h = java.net.URI.create(url).getHost(); return h == null ? clip(url, 40) : h; }
+        catch (Exception e) { return clip(url == null ? "" : url, 40); }
+    }
+
+    private static String clip(String s, int max) {
+        String t = s.replaceAll("\\s+", " ").trim();
+        return t.length() <= max ? t : t.substring(0, max - 1).trim() + "…";
     }
 
     /** Reads the focused field back after a coordinate fill; "" if it matches or can't be read. */

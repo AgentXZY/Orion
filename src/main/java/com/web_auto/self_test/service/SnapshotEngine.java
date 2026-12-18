@@ -197,6 +197,8 @@ public class SnapshotEngine {
 
                     function shouldCapture(el) {
                         const tag = el.tagName.toLowerCase();
+                        // Never capture the agent's own HUD / cursor overlay
+                        if (el.closest && el.closest('#aether-overlay-root, [data-aether-ignore="true"]')) return false;
                         if (['body','html','main','article','section',
                              'header','footer','nav','aside'].includes(tag)) return false;
                         if (!isVisible(el))           return false;
@@ -393,12 +395,17 @@ public class SnapshotEngine {
     private List<DomElement> detectVisionElements(Page page, int viewportWidth, int viewportHeight) {
         if (!visionClient.isEnabled() || viewportWidth <= 0 || viewportHeight <= 0) return List.of();
         try {
-            byte[] screenshot = page.screenshot(); // viewport only: matches the coordinate space
+            byte[] screenshot = page.screenshot(visionShot()); // viewport only: matches the coordinate space
             return visionClient.detectElements(screenshot, viewportWidth, viewportHeight);
         } catch (Exception e) {
             System.out.println("⚠️  Screenshot for vision failed: " + e.getMessage());
             return List.of();
         }
+    }
+
+    /** Mirage must not detect the agent's own HUD/cursor as page elements: hide it in the shot. */
+    private static Page.ScreenshotOptions visionShot() {
+        return new Page.ScreenshotOptions().setStyle("#aether-overlay-root { visibility: hidden !important; }");
     }
 
     // ── Short-page multi-viewport sweep ───────────────────────────────────────
@@ -433,7 +440,7 @@ public class SnapshotEngine {
                 double actual = scrollWindowTo(page, (double) i * vh);
                 page.waitForTimeout(SWEEP_SETTLE_MS); // lazy content
                 if (!offsets.isEmpty() && actual <= offsets.get(offsets.size() - 1)) break; // hit the bottom
-                shots.add(page.screenshot());
+                shots.add(page.screenshot(visionShot()));
                 offsets.add(actual);
             }
         } catch (Exception e) {
@@ -568,14 +575,18 @@ public class SnapshotEngine {
                     if (window.__aetherObserver) window.__aetherObserver.disconnect();
                     window.__aetherMutations = 0;
                     window.__aetherObserver = new MutationObserver(list => {
-                        // The agent's own target highlight box is not a page change
-                        const isHl = n => !!n && n.id === '__aether_hl';
+                        // The agent's own target highlight box and HUD/cursor overlay are not page changes
+                        const isOwn = n => {
+                            const e = n && (n.nodeType === 1 ? n : n.parentElement);
+                            return !!e && (e.id === '__aether_hl' || e.id === 'aether-overlay-root'
+                                || !!(e.closest && e.closest('#aether-overlay-root')));
+                        };
                         for (const m of list) {
                             if (m.type === 'attributes' && m.attributeName === 'data-aether-id') continue;
-                            if (isHl(m.target)) continue;
+                            if (isOwn(m.target)) continue;
                             if (m.type === 'childList') {
                                 const nodes = [...m.addedNodes, ...m.removedNodes];
-                                if (nodes.length > 0 && nodes.every(isHl)) continue;
+                                if (nodes.length > 0 && nodes.every(isOwn)) continue;
                             }
                             window.__aetherMutations++;
                         }
