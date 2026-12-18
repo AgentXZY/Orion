@@ -2,6 +2,7 @@ package com.web_auto.self_test.service;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -325,7 +326,9 @@ public class SnapshotEngine {
                     return JSON.stringify({
                         elements:       allElements.slice(0, 300),
                         viewportWidth:  window.innerWidth,
-                        viewportHeight: window.innerHeight
+                        viewportHeight: window.innerHeight,
+                        scrollY:        window.scrollY,
+                        scrollHeight:   document.documentElement.scrollHeight
                     });
                 })()
             """);
@@ -338,12 +341,26 @@ public class SnapshotEngine {
             );
             elements.forEach(SnapshotEngine::redactSensitive); // backstop for the JS redaction
 
+            int    viewportWidth  = root.path("viewportWidth").asInt(0);
+            int    viewportHeight = root.path("viewportHeight").asInt(0);
+            double scrollY        = root.path("scrollY").asDouble(0);
+            double ratio = root.path("scrollHeight").asDouble(0) / Math.max(viewportHeight, 1);
+            for (DomElement e : elements) e.setCaptureScrollY(scrollY);
+
             int domCount = elements.size();
             if (visionClient.isEnabled()) {
                 if (shouldRunVision(domCount, visionDomThreshold)) {
                     long visionStart = System.nanoTime();
-                    List<DomElement> vision = detectVisionElements(page,
-                        root.path("viewportWidth").asInt(0), root.path("viewportHeight").asInt(0));
+                    List<DomElement> vision;
+                    if (shouldSweepViewports(ratio, domCount, visionDomThreshold)) {
+                        int count = sweepViewportCount(ratio);
+                        System.out.println("🧭 Short page (height " + String.format("%.1f", ratio)
+                            + "× viewport) — Mirage sweep over " + count + " viewports");
+                        vision = sweepVisionElements(page, viewportWidth, viewportHeight, count, scrollY);
+                    } else {
+                        vision = detectVisionElements(page, viewportWidth, viewportHeight);
+                        for (DomElement v : vision) v.setCaptureScrollY(scrollY);
+                    }
                     record(metrics, Stage.VISION, visionStart);
                     elements = mergeVisionElements(elements, vision, VISION_DEDUP_PX);
                 } else {
@@ -384,24 +401,116 @@ public class SnapshotEngine {
         }
     }
 
+    // ── Short-page multi-viewport sweep ───────────────────────────────────────
+
+    static final double SWEEP_MAX_RATIO = 3.0;
+    static final int    SWEEP_MAX_VIEWPORTS = 3;
+    private static final int SWEEP_SETTLE_MS = 150;
+
     /**
-     * DOM elements plus every vision element whose center is more than
-     * {@code minDistancePx} away from all DOM element centers (the rest are
-     * duplicates of something the DOM snapshot already has).
+     * Sweep several viewports only on short pages (1 &lt; height/viewport &lt;= 3) where
+     * vision runs anyway. Tall pages and DOM-rich pages keep the old behaviour.
+     */
+    static boolean shouldSweepViewports(double ratio, int domCount, int threshold) {
+        return shouldRunVision(domCount, threshold) && ratio > 1.0 && ratio <= SWEEP_MAX_RATIO;
+    }
+
+    static int sweepViewportCount(double ratio) {
+        return (int) Math.max(1, Math.min(SWEEP_MAX_VIEWPORTS, Math.ceil(ratio)));
+    }
+
+    /**
+     * Screenshots up to {@code count} viewports (scrolling by one viewport height from
+     * the top), runs Mirage on them in parallel and tags each detection with the
+     * scroll offset of its screenshot. The original scroll position is always restored.
+     */
+    private List<DomElement> sweepVisionElements(Page page, int vw, int vh, int count, double originalScrollY) {
+        List<byte[]> shots = new ArrayList<>();
+        List<Double> offsets = new ArrayList<>();
+        try {
+            for (int i = 0; i < count; i++) {
+                double actual = scrollWindowTo(page, (double) i * vh);
+                page.waitForTimeout(SWEEP_SETTLE_MS); // lazy content
+                if (!offsets.isEmpty() && actual <= offsets.get(offsets.size() - 1)) break; // hit the bottom
+                shots.add(page.screenshot());
+                offsets.add(actual);
+            }
+        } catch (Exception e) {
+            System.out.println("⚠️  Vision sweep stopped early: " + e.getMessage());
+        } finally {
+            try { scrollWindowTo(page, originalScrollY); } catch (Exception ignored) {}
+        }
+
+        List<java.util.concurrent.CompletableFuture<List<DomElement>>> calls = new ArrayList<>();
+        for (byte[] shot : shots)
+            calls.add(java.util.concurrent.CompletableFuture.supplyAsync(
+                () -> visionClient.detectElements(shot, vw, vh))); // never throws
+        List<DomElement> all = new ArrayList<>();
+        for (int i = 0; i < calls.size(); i++) {
+            double offset = offsets.get(i);
+            for (DomElement v : calls.get(i).join()) {
+                v.setCaptureScrollY(offset);
+                double yNow = pageY(v) - originalScrollY; // position in the view the agent is on
+                v.setOffscreen(yNow < 0 || yNow >= vh);
+                all.add(v);
+            }
+        }
+        return all;
+    }
+
+    /** Instant (no smooth-scroll animation) window scroll; returns the real scrollY. */
+    private static double scrollWindowTo(Page page, double y) {
+        Object actual = page.evaluate(
+            "y => { window.scrollTo({ top: y, left: window.scrollX, behavior: 'instant' }); return window.scrollY; }", y);
+        return actual instanceof Number n ? n.doubleValue() : y;
+    }
+
+    /** Page-space Y of an element's center (viewport Y + scroll offset at capture). */
+    public static double pageY(DomElement e) {
+        return e.getCenterY() + (e.getCaptureScrollY() == null ? 0 : e.getCaptureScrollY());
+    }
+
+    /**
+     * DOM elements plus every vision element that is not a duplicate. Distances are
+     * measured in page space, so detections from different scroll offsets compare
+     * correctly. A vision element is a duplicate if it is within {@code minDistancePx} of:
+     * a DOM element; a kept vision element from another screenshot (overlapping
+     * viewports); or — same label at the same on-screen spot in another screenshot —
+     * a sticky/fixed element that every screenshot shows.
      */
     static List<DomElement> mergeVisionElements(List<DomElement> dom, List<DomElement> vision,
                                                 double minDistancePx) {
         List<DomElement> merged = new ArrayList<>(dom);
         if (vision == null) return merged;
+        List<DomElement> kept = new ArrayList<>();
         for (DomElement v : vision) {
             if (v.getCenterX() == null || v.getCenterY() == null) continue;
             boolean duplicate = dom.stream()
                 .filter(d -> d.getCenterX() != null && d.getCenterY() != null)
-                .anyMatch(d -> Math.hypot(d.getCenterX() - v.getCenterX(),
-                                          d.getCenterY() - v.getCenterY()) <= minDistancePx);
-            if (!duplicate) merged.add(v);
+                .anyMatch(d -> pageDistance(d, v) <= minDistancePx);
+            for (int i = 0; !duplicate && i < kept.size(); i++) {
+                DomElement k = kept.get(i);
+                if (sameCapture(k, v)) continue; // one screenshot: keep Mirage's own output as-is
+                duplicate = pageDistance(k, v) <= minDistancePx
+                    || (Objects.equals(k.getText(), v.getText())
+                        && Math.hypot(k.getCenterX() - v.getCenterX(),
+                                      k.getCenterY() - v.getCenterY()) <= minDistancePx);
+            }
+            if (!duplicate) {
+                merged.add(v);
+                kept.add(v);
+            }
         }
         return merged;
+    }
+
+    private static double pageDistance(DomElement a, DomElement b) {
+        return Math.hypot(a.getCenterX() - b.getCenterX(), pageY(a) - pageY(b));
+    }
+
+    private static boolean sameCapture(DomElement a, DomElement b) {
+        return Objects.equals(a.getCaptureScrollY() == null ? 0.0 : a.getCaptureScrollY(),
+                              b.getCaptureScrollY() == null ? 0.0 : b.getCaptureScrollY());
     }
 
     // ── Page state (for planner/executor context) ─────────────────────────────
@@ -596,7 +705,8 @@ public class SnapshotEngine {
                     String.valueOf(e.getHref()),
                     e.isSelected() + "," + e.isInPopup() + "," + e.isOffscreen() + "," + e.isEnabled(),
                     e.getCenterX() == null ? "" : String.valueOf(Math.round(e.getCenterX())),
-                    e.getCenterY() == null ? "" : String.valueOf(Math.round(e.getCenterY()))) + "\n";
+                    e.getCenterY() == null ? "" : String.valueOf(Math.round(e.getCenterY())),
+                    e.getCaptureScrollY() == null ? "" : String.valueOf(Math.round(e.getCaptureScrollY()))) + "\n";
                 digest.update(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
             return java.util.HexFormat.of().formatHex(digest.digest());

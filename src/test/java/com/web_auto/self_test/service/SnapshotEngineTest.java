@@ -179,6 +179,71 @@ class SnapshotEngineTest {
 		assertEquals(3, calls[0]);
 	}
 
+	@Test
+	void viewportSweepOnlyOnShortSparsePages() {
+		assertEquals(true, SnapshotEngine.shouldSweepViewports(2.5, 5, 15));   // short + sparse
+		assertEquals(true, SnapshotEngine.shouldSweepViewports(3.0, 5, 15));   // boundary inclusive
+		assertEquals(false, SnapshotEngine.shouldSweepViewports(3.5, 5, 15));  // tall page: single viewport
+		assertEquals(false, SnapshotEngine.shouldSweepViewports(2.5, 40, 15)); // DOM-rich: vision skipped
+		assertEquals(false, SnapshotEngine.shouldSweepViewports(1.0, 5, 15));  // fits one viewport
+		assertEquals(true, SnapshotEngine.shouldSweepViewports(2.0, 400, 0));  // vision forced on
+
+		assertEquals(2, SnapshotEngine.sweepViewportCount(1.3));
+		assertEquals(3, SnapshotEngine.sweepViewportCount(2.4));
+		assertEquals(3, SnapshotEngine.sweepViewportCount(3.0));
+	}
+
+	@Test
+	void visionMergeDeduplicatesInPageSpaceAcrossScrollOffsets() {
+		DomElement dom = scrolled(centered(element("Sign in", false), 100, 100), 0);
+
+		// same viewport spot as the DOM element but captured one viewport lower: different place → kept
+		DomElement lower = vision("Promo", 100, 110, 720);
+		// within 25px of the DOM element in page space → dropped
+		DomElement overDom = vision("Sign in icon", 105, 115, 0);
+		// one detection seen in two overlapping screenshots: page y 1000 vs 1005 → one kept
+		DomElement first = vision("Play", 400, 280, 720);
+		DomElement again = vision("Play", 402, 105, 900);
+		// a distinct element further down → kept
+		DomElement footer = vision("Contact", 400, 600, 900);
+
+		List<DomElement> merged = SnapshotEngine.mergeVisionElements(List.of(dom),
+				List.of(lower, overDom, first, again, footer), SnapshotEngine.VISION_DEDUP_PX);
+		assertEquals(List.of(dom, lower, first, footer), merged);
+	}
+
+	@Test
+	void stickyElementSeenInEveryScreenshotIsKeptOnce() {
+		DomElement header0 = vision("Menu", 30, 20, 0);
+		DomElement header1 = vision("Menu", 31, 21, 720);   // fixed header, same on-screen spot
+		DomElement other1 = vision("Search", 31, 21, 1440); // same spot, different label → kept
+		List<DomElement> merged = SnapshotEngine.mergeVisionElements(List.of(),
+				List.of(header0, header1, other1), SnapshotEngine.VISION_DEDUP_PX);
+		assertEquals(List.of(header0, other1), merged);
+	}
+
+	@Test
+	void singleScreenshotOutputIsNotDeduplicatedAgainstItself() {
+		// two Mirage boxes 10px apart in ONE screenshot stay as Mirage returned them (old behaviour)
+		DomElement a = vision("A", 100, 100, 0);
+		DomElement b = vision("B", 105, 108, 0);
+		assertEquals(List.of(a, b),
+				SnapshotEngine.mergeVisionElements(List.of(), List.of(a, b), SnapshotEngine.VISION_DEDUP_PX));
+		assertEquals(820.0, SnapshotEngine.pageY(vision("X", 0, 100, 720)), 1e-9);
+	}
+
+	private static DomElement vision(String label, double x, double y, double scrollY) {
+		DomElement v = scrolled(centered(element(label, false), x, y), scrollY);
+		v.setSource("mirage");
+		v.setTag("vision");
+		return v;
+	}
+
+	private static DomElement scrolled(DomElement e, double scrollY) {
+		e.setCaptureScrollY(scrollY);
+		return e;
+	}
+
 	private static DomElement centered(DomElement e, double x, double y) {
 		e.setCenterX(x);
 		e.setCenterY(y);

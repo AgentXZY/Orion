@@ -19,6 +19,15 @@ public class DomElement {
     private Double centerY;
     /** "dom" for DOM-captured elements, "mirage" for vision-detected ones. */
     private String source = "dom";
+    /**
+     * window.scrollY when centerX/centerY were captured (they are viewport coordinates
+     * at that scroll position). Page-space Y = centerY + captureScrollY; null counts as 0.
+     */
+    private Double captureScrollY;
+
+    public Double getCaptureScrollY() { return captureScrollY; }
+    public void setCaptureScrollY(Double captureScrollY) { this.captureScrollY = captureScrollY; }
+
     /** The element's autocomplete attribute (used to detect password / card fields). */
     private String autocomplete;
 

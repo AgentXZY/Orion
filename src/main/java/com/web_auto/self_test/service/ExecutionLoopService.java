@@ -728,9 +728,15 @@ public class ExecutionLoopService {
     private String executeVisionAction(Page page, AgentAction action, String act, DomElement el) {
         if (el.getCenterX() == null || el.getCenterY() == null)
             return "vision element has no coordinates";
-        double x = el.getCenterX(), y = el.getCenterY();
+        if ("select".equals(act))
+            return "select needs a native <select> from the DOM list, not a vision element";
+
+        // Detections from a short-page sweep may sit in another viewport: scroll there first,
+        // then use where the target is on screen NOW for both the highlight and the mouse
+        double[] pt = visionViewportPoint(page, el);
+        double x = pt[0], y = pt[1];
         System.out.println("👁️  Vision " + act + " at (" + Math.round(x) + ", " + Math.round(y) + ")");
-        if ("click".equals(act) || "fill".equals(act)) highlightTarget(page, el, el.getUid());
+        if ("click".equals(act) || "fill".equals(act)) highlightPoint(page, x, y);
 
         switch (act) {
             case "click" -> page.mouse().click(x, y);
@@ -758,12 +764,8 @@ public class ExecutionLoopService {
                 page.keyboard().press(key);
             }
 
-            // Vision elements come from a viewport screenshot: they are already on screen
+            // visionViewportPoint above already scrolled the detection into view
             case "scroll" -> page.waitForTimeout(200);
-
-            case "select" -> {
-                return "select needs a native <select> from the DOM list, not a vision element";
-            }
 
             default -> throw new IllegalArgumentException("Unknown action '" + act + "'");
         }
@@ -781,18 +783,55 @@ public class ExecutionLoopService {
      * shortly after the action fires. Never throws.
      */
     private void highlightTarget(Page page, DomElement el, String uid) {
+        if (isVisionElement(el)) {
+            if (el.getCenterX() == null || el.getCenterY() == null) return;
+            double[] pt = visionViewportPoint(page, el); // scrolls a swept detection into view
+            highlightPoint(page, pt[0], pt[1]);
+            return;
+        }
+        if (uid == null || uid.isBlank()) return;
+        Map<String, Object> arg = new HashMap<>();
+        arg.put("uid", uid);
+        drawHighlight(page, arg);
+    }
+
+    /** Highlight box centered on a viewport point (vision targets). */
+    private void highlightPoint(Page page, double x, double y) {
+        Map<String, Object> arg = new HashMap<>();
+        arg.put("x", x - 20);
+        arg.put("y", y - 14);
+        arg.put("w", 40);
+        arg.put("h", 28);
+        drawHighlight(page, arg);
+    }
+
+    /**
+     * Viewport point of a vision detection right now. Its page-space Y is its capture
+     * viewport Y plus the capture scroll offset; if that is outside the current view,
+     * the window is scrolled to center it first. Falls back to the stored center.
+     */
+    private double[] visionViewportPoint(Page page, DomElement el) {
+        double fallbackY = el.getCenterY();
         try {
-            Map<String, Object> arg = new HashMap<>();
-            if (isVisionElement(el)) {
-                if (el.getCenterX() == null || el.getCenterY() == null) return;
-                arg.put("x", el.getCenterX() - 20);
-                arg.put("y", el.getCenterY() - 14);
-                arg.put("w", 40);
-                arg.put("h", 28);
-            } else {
-                if (uid == null || uid.isBlank()) return;
-                arg.put("uid", uid);
-            }
+            Object y = page.evaluate("""
+                py => {
+                    const vh = window.innerHeight;
+                    let y = py - window.scrollY;
+                    if (y < 0 || y >= vh) {
+                        window.scrollTo({ top: Math.max(0, py - vh / 2), left: window.scrollX, behavior: 'instant' });
+                        y = py - window.scrollY;
+                    }
+                    return y;
+                }
+                """, SnapshotEngine.pageY(el));
+            return new double[] { el.getCenterX(), y instanceof Number n ? n.doubleValue() : fallbackY };
+        } catch (Exception e) {
+            return new double[] { el.getCenterX(), fallbackY };
+        }
+    }
+
+    private void drawHighlight(Page page, Map<String, Object> arg) {
+        try {
             Object shown = page.evaluate("""
                 a => {
                     let r = a;
