@@ -193,4 +193,11 @@ class ExecutionLoopServiceTest {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));
 	}
+
+	@Test
+	void clickAttemptsAreBoundedWellBelowPlaywrightDefault() {
+		// pre-scroll + scroll + hover + click + force click must not approach the 30s Playwright default
+		double worstCase = 4 * ExecutionLoopService.CLICK_TIMEOUT_MS + ExecutionLoopService.FORCE_CLICK_TIMEOUT_MS;
+		assertTrue(worstCase <= 15000, "click budget too large: " + worstCase);
+	}
 }

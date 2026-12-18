@@ -70,6 +70,10 @@ public class ExecutionLoopService {
 
     /** How long the target highlight is shown before a click/fill fires. */
     private static final int HIGHLIGHT_MS = 300;
+    // Per-attempt click budgets. Without them Playwright waits its 30s default per call, so a popup element
+    // that is listed but not actionable stalled a step for ~30s before the fallbacks ran.
+    static final double CLICK_TIMEOUT_MS = 3000;
+    static final double FORCE_CLICK_TIMEOUT_MS = 2000;
 
     public ExecutionLoopService(SnapshotEngine snapshotEngine,
                                 LocatorResolver locatorResolver,
@@ -731,7 +735,8 @@ public class ExecutionLoopService {
             case "click" -> {
                 Locator locator = getLocator(page, action.getUid());
                 try { // bring it on screen first so the highlight is visible
-                    locator.scrollIntoViewIfNeeded(new Locator.ScrollIntoViewIfNeededOptions().setTimeout(5000));
+                    locator.scrollIntoViewIfNeeded(
+                        new Locator.ScrollIntoViewIfNeededOptions().setTimeout(CLICK_TIMEOUT_MS));
                 } catch (Exception ignored) {} // safeClick has its own fallbacks
                 highlightTarget(page, target, action.getUid());
                 safeClick(page, locator, action.getUid());
@@ -1007,22 +1012,30 @@ public class ExecutionLoopService {
     // ── Click with 3 fallbacks ───────────────────────────────────────────────
 
     private void safeClick(Page page, Locator locator, String uid) {
-        // Try 1: scroll → wait → hover → click
-        try {
-            locator.scrollIntoViewIfNeeded();
-            page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 200));
-            locator.hover();
-            page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 250));
-            locator.click();
-            return;
-        } catch (Exception e) {
-            System.out.println("⚠️  Normal click failed: " + e.getMessage().split("\n")[0]);
+        // Try 1: scroll → wait → hover → click (bounded; skipped when the element is not visible right now,
+        // since waiting for actionability on a hidden popup item only burns the timeout)
+        boolean visible;
+        try { visible = locator.isVisible(); } catch (Exception e) { visible = false; }
+        if (visible) {
+            try {
+                locator.scrollIntoViewIfNeeded(
+                    new Locator.ScrollIntoViewIfNeededOptions().setTimeout(CLICK_TIMEOUT_MS));
+                page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 200));
+                locator.hover(new Locator.HoverOptions().setTimeout(CLICK_TIMEOUT_MS));
+                page.waitForTimeout(ThreadLocalRandom.current().nextInt(80, 250));
+                locator.click(new Locator.ClickOptions().setTimeout(CLICK_TIMEOUT_MS));
+                return;
+            } catch (Exception e) {
+                System.out.println("⚠️  Normal click failed: " + e.getMessage().split("\n")[0]);
+            }
+        } else {
+            System.out.println("⚠️  " + uid + " not visible — skipping normal click");
         }
 
         // Try 2: force click (skips viewport/stability checks)
         try {
             System.out.println("🔄 Force click...");
-            locator.click(new Locator.ClickOptions().setForce(true));
+            locator.click(new Locator.ClickOptions().setForce(true).setTimeout(FORCE_CLICK_TIMEOUT_MS));
             return;
         } catch (Exception e) {
             System.out.println("⚠️  Force click failed: " + e.getMessage().split("\n")[0]);

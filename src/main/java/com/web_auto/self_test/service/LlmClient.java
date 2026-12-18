@@ -516,7 +516,12 @@ public class LlmClient {
 				- Keep each plan step atomic (one UI interaction per step). Never bundle clicking a button that opens a
 				  modal/dialog/menu together with typing or selecting items inside that modal—always make opening the modal
 				  its own separate step.
-				- Do NOT invent steps to click 'Options', 'More Options', or 'Menu' buttons unless needed; preserve EVERY
+				- When a step types into a UI search box, dropdown filter or modal, use the human-readable name shown in
+				  the UI (e.g. "Spring Web" or just "web"), NEVER internal Maven/npm artifact IDs or package names
+				  (e.g. not "spring-boot-starter-web").
+				- Do NOT invent steps to click 'Options', 'More Options', 'Show Options', 'Advanced', or 'Menu' toggles
+				  unless you know that toggle exists on this site and hides a needed control (on start.spring.io,
+				  Language and Spring Boot version are visible by default—no expand step). Preserve EVERY
 				  user-requested setting (language, build tool, version, group, artifact, dependencies) across both initial
 				  plans and replans.
 				- Never assume a user-requested software version, date, or option does not exist due to your training
@@ -609,7 +614,11 @@ public class LlmClient {
 				    '4.0.10' or '4.0.11', exact field text, or exact selected item) is explicitly visible and marked selected
 				    in the current page state. When in doubt—or if the requested value is not visible—inspect/open the
 				    dropdown or list first instead of returning 'already_done'. A similar value (e.g. '4.0.10' when
-				    '4.0.11' is requested) does NOT count.
+				    '4.0.11' is requested) does NOT count. When the exact requested value is missing from the opened
+				    list, return replan right away—do NOT first click a near-miss value (e.g. '4.0.11') as a "proxy".
+				21. When a "fill" into a search/autocomplete box returns no suggestions, do NOT keep clicking the input or
+				    random popup buttons—re-fill with a shorter/simpler keyword (e.g. 'web' instead of
+				    'spring-boot-starter-web'), or press Escape if stuck.
 
 				step_status: Set step_status to 'final' whenever your action completes the CURRENT PLAN STEP (such as typing
 				into a search box that auto-submits, or clicking a link/button that opens the next page). Only use
