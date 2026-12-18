@@ -156,6 +156,30 @@ class ExecutionLoopServiceTest {
 	}
 
 	@Test
+	void terminalActionsAreDetectedForPreflight() {
+		for (String s : java.util.List.of("GENERATE", "Generate project", "Submit", "Proceed to Checkout",
+				"Place order", "Confirm booking", "Book now", "Search Flights", "Download", "Download TLauncher"))
+			assertTrue(ExecutionLoopService.isTerminalAction(s), s);
+		for (String s : java.util.List.of("Generated report", "Downloads folder", "Search", "Add dependencies",
+				"Spring Web", "Flights", ""))
+			assertFalse(ExecutionLoopService.isTerminalAction(s), s);
+		assertFalse(ExecutionLoopService.isTerminalAction(null));
+	}
+
+	@Test
+	void preflightBlocksAtMostMaxRetriesThenProceeds() {
+		assertTrue(ExecutionLoopService.preflightDecision(true, 0, 2) == ExecutionLoopService.PreflightDecision.PROCEED);
+		assertTrue(ExecutionLoopService.preflightDecision(false, 0, 2) == ExecutionLoopService.PreflightDecision.BLOCK);
+		assertTrue(ExecutionLoopService.preflightDecision(false, 1, 2) == ExecutionLoopService.PreflightDecision.BLOCK);
+		// cap reached: never a third block, so the gate can't loop
+		assertTrue(ExecutionLoopService.preflightDecision(false, 2, 2)
+				== ExecutionLoopService.PreflightDecision.PROCEED_AFTER_CAP);
+		assertTrue(ExecutionLoopService.preflightDecision(false, 5, 2)
+				== ExecutionLoopService.PreflightDecision.PROCEED_AFTER_CAP);
+		assertTrue(ExecutionLoopService.preflightDecision(true, 2, 2) == ExecutionLoopService.PreflightDecision.PROCEED);
+	}
+
+	@Test
 	void scrollThatDidNotMoveIsIneffective() {
 		assertFalse(ExecutionLoopService.isEffective("scroll", false, "the page did not move", false));
 		assertTrue(ExecutionLoopService.isEffective("scroll", false, "", false));

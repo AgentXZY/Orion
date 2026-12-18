@@ -20,7 +20,8 @@ public class RunMetrics {
         EMBEDDING("Embed"),
         EXECUTOR_LLM("LLM"),
         ACTION("Act"),
-        REPLAN("Replan");
+        REPLAN("Replan"),
+        PREFLIGHT("Verify");
 
         private final String label;
 
@@ -37,6 +38,7 @@ public class RunMetrics {
         private long totalNs = -1;
         private boolean finalVerification;
         private boolean embeddingCached;
+        private String embeddingSkipReason; // non-null: list too small to need ranking
 
         StepMetrics(int step, long startNs) {
             this.step = step;
@@ -60,6 +62,11 @@ public class RunMetrics {
 
         public boolean isEmbeddingCached() { return embeddingCached; }
 
+        /** No embedding call: the list already fits the prompt budget (e.g. reason "<=50"). */
+        public void markEmbeddingSkipped(String reason) { embeddingSkipReason = reason; }
+
+        public boolean isEmbeddingSkipped() { return embeddingSkipReason != null; }
+
         public boolean isFinalVerification() { return finalVerification; }
 
         public int getStep() { return step; }
@@ -82,7 +89,12 @@ public class RunMetrics {
             List<String> parts = new ArrayList<>();
             for (Stage s : Stage.values()) {
                 long ms = getStageMs(s);
-                if (s == Stage.REPLAN && ms < 0) continue; // only shown when a replan happened
+                // only shown when they happened
+                if ((s == Stage.REPLAN || s == Stage.PREFLIGHT) && ms < 0) continue;
+                if (s == Stage.EMBEDDING && ms < 0 && embeddingSkipReason != null) {
+                    parts.add(s.label() + ": skipped (" + embeddingSkipReason + ")");
+                    continue;
+                }
                 if (s == Stage.EMBEDDING && ms < 0 && embeddingCached) {
                     parts.add(s.label() + ": cached");
                     continue;
@@ -210,6 +222,8 @@ public class RunMetrics {
             closedSteps == 0 ? "-" : (stepSum / closedSteps) + "ms", closedSteps));
         long cacheHits = steps.stream().filter(StepMetrics::isEmbeddingCached).count();
         sb.append(String.format("%-28s %d%n", "Embedding cache hits:", cacheHits));
+        long smallSkips = steps.stream().filter(StepMetrics::isEmbeddingSkipped).count();
+        sb.append(String.format("%-28s %d%n", "Embedding skipped (small):", smallSkips));
         sb.append(rule).append('\n');
         StepMetrics fin = getFinalVerificationStep();
         sb.append(String.format("%-28s %s%n", "Final verification:",

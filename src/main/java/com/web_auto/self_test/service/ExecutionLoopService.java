@@ -64,6 +64,10 @@ public class ExecutionLoopService {
     @Value("${aether.agent.auto-approve:false}")
     private boolean autoApprove;
 
+    /** Pre-flight blocks per run before a terminal click is allowed anyway (never loops). */
+    @Value("${aether.agent.preflight-max-retries:2}")
+    private int preflightMaxRetries = 2;
+
     /** How long the target highlight is shown before a click/fill fires. */
     private static final int HIGHLIGHT_MS = 300;
 
@@ -164,7 +168,8 @@ public class ExecutionLoopService {
             // Recovery state
             int    consecutiveFailures = 0;
             int    replans             = 0;
-            String pendingReplanReason = null;   // set by executor "replan"/"blocked"
+            String pendingReplanReason = null;   // set by executor "replan"/"blocked" or the pre-flight gate
+            int    preflightBlocks     = 0;      // terminal clicks blocked by the pre-flight check
             String lastClickedUid      = "";
             int    sameClickCount      = 0;
             String lastActionKey       = "";     // last effective action, for the repeated-fill guard
@@ -349,6 +354,47 @@ public class ExecutionLoopService {
                     lastResult = msg;
                     consecutiveFailures++;
                     continue;
+                }
+
+                // Pre-flight: before a terminal click (Generate, Submit, Checkout, ...) check that the
+                // page satisfies EVERY requirement of the goal; block + replan if not (capped)
+                if ("click".equals(act)
+                        && isTerminalAction(safetyGateLabel(findElement(action.getUid(), elements)))) {
+                    String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
+                    LlmClient.PreflightResult verdict = null;
+                    long preflightStart = System.nanoTime();
+                    try {
+                        verdict = llmClient.verifyBeforeTerminal(goal, label, pageState,
+                            selectedLabels(elements), executionHistory);
+                    } catch (Exception e) {
+                        System.out.println("⚠️  Pre-flight check failed (" + shortMessage(e) + ") — proceeding");
+                    } finally {
+                        recordLlmStage(metrics, stepMetrics, Stage.PREFLIGHT, preflightStart);
+                    }
+                    if (verdict != null) {
+                        String missing = String.join(", ", verdict.missing());
+                        switch (preflightDecision(verdict.ok(), preflightBlocks, preflightMaxRetries)) {
+                            case PROCEED -> System.out.println("🛫 Pre-flight OK before '" + label + "'");
+                            case BLOCK -> {
+                                if (dryRun) {
+                                    System.out.println("🧪 [DRY-RUN] Pre-flight would block '" + label
+                                        + "' — missing/wrong: " + missing);
+                                } else {
+                                    preflightBlocks++;
+                                    String msg = "Pre-flight blocked '" + label + "' — missing/wrong: " + missing;
+                                    System.out.println("🛫 " + msg + " (" + preflightBlocks + "/"
+                                        + preflightMaxRetries + ")");
+                                    executionHistory.add("PRE-FLIGHT BLOCKED: " + label + " — missing: " + missing);
+                                    lastResult = msg + ". Add the missing items before clicking it.";
+                                    pendingReplanReason = msg + ". Plan only the steps that add/fix these, then click '"
+                                        + label + "' again.";
+                                    continue;
+                                }
+                            }
+                            case PROCEED_AFTER_CAP -> System.out.println("⚠️  Pre-flight still reports missing ("
+                                + missing + ") but the retry cap (" + preflightMaxRetries + ") is reached — proceeding");
+                        }
+                    }
                 }
 
                 // Dry run: show what the agent locked onto, without clicking/typing
@@ -553,6 +599,33 @@ public class ExecutionLoopService {
     /** True for buttons/links whose action is irreversible: spending money, booking/ordering, deleting, transferring. */
     static boolean isSensitiveLabel(String label) {
         return label != null && SENSITIVE.matcher(label.replaceAll("\\s+", " ")).find();
+    }
+
+    private static final java.util.regex.Pattern TERMINAL = java.util.regex.Pattern.compile(
+        "(?i)\\b(generate|submit|checkout|place order|confirm booking|book now|search flights|download)\\b");
+
+    /** True for buttons that commit the whole task (Generate, Submit, Checkout, Download, ...). */
+    static boolean isTerminalAction(String label) {
+        return label != null && TERMINAL.matcher(label.replaceAll("\\s+", " ")).find();
+    }
+
+    enum PreflightDecision { PROCEED, BLOCK, PROCEED_AFTER_CAP }
+
+    /** ok → proceed; not ok → block (and replan) until {@code maxRetries} blocks, then proceed. */
+    static PreflightDecision preflightDecision(boolean ok, int blocksSoFar, int maxRetries) {
+        if (ok) return PreflightDecision.PROCEED;
+        return blocksSoFar < maxRetries ? PreflightDecision.BLOCK : PreflightDecision.PROCEED_AFTER_CAP;
+    }
+
+    /** Labels of currently selected/checked elements, for the pre-flight check. */
+    private static List<String> selectedLabels(List<DomElement> elements) {
+        List<String> out = new ArrayList<>();
+        for (DomElement e : elements) {
+            if (!e.isSelected()) continue;
+            String l = safetyGateLabel(e);
+            if (!l.isBlank()) out.add(l);
+        }
+        return out;
     }
 
     /** Everything the Safety Gate inspects on the target: visible text, aria-label and placeholder. */

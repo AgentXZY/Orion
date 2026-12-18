@@ -29,10 +29,15 @@ import com.web_auto.self_test.model.DomElement;
 @Service
 public class VisionClient {
 
-    private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    /** Short connect timeout: an offline server still fails fast (DOM-only mode). */
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
 
     private final ObjectMapper mapper = new ObjectMapper();
-    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+    private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
+
+    /** Whole-request timeout: local inference can be slow on a cold/first request. */
+    @Value("${aether.vision.timeout-seconds:15}")
+    private int timeoutSeconds = 15;
 
     @Value("${aether.vision.url:http://localhost:8001/vision/parse}")
     private String visionUrl;
@@ -56,7 +61,7 @@ public class VisionClient {
             String boundary = "----AetherBoundary" + UUID.randomUUID().toString().replace("-", "");
             HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(visionUrl))
-                .timeout(TIMEOUT)
+                .timeout(Duration.ofSeconds(Math.max(1, timeoutSeconds)))
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(multipartBody(boundary, screenshot)))
                 .build();

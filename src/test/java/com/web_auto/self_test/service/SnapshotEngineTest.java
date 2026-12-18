@@ -152,6 +152,7 @@ class SnapshotEngineTest {
 			}
 		};
 		SnapshotEngine engine = new SnapshotEngine(fake, new VisionClient());
+		engine.embeddingSkipMax = 0; // exercise the cache, not the small-list skip
 		java.util.function.Supplier<List<DomElement>> page = () -> List.of(
 				centered(element("Search", false), 10, 10), centered(element("Login", false), 50, 10));
 
@@ -177,6 +178,42 @@ class SnapshotEngineTest {
 		// same page but the plan moved to another step is a miss
 		engine.rankWithCache(changed, "goal | step 2", null);
 		assertEquals(3, calls[0]);
+	}
+
+	@Test
+	void smallElementListsSkipTheEmbeddingClient() {
+		int[] calls = { 0 };
+		EmbeddingClient fake = new EmbeddingClient() {
+			@Override
+			public List<Integer> rankBySimilarity(String query, List<String> texts, int topK) {
+				calls[0]++;
+				List<Integer> idx = new java.util.ArrayList<>();
+				for (int i = texts.size() - 1; i >= 0; i--) idx.add(i); // reversed: visible if used
+				return idx;
+			}
+		};
+		SnapshotEngine engine = new SnapshotEngine(fake, new VisionClient());
+
+		List<DomElement> small = new java.util.ArrayList<>();
+		for (int i = 0; i < 30; i++) small.add(element("item " + i, false));
+		DomElement popupRow = element("popup row", true);
+		small.add(popupRow);
+
+		var metrics = new com.web_auto.self_test.model.RunMetrics().startStep(1);
+		List<DomElement> out = engine.rankWithCache(small, "goal | step", metrics);
+		assertEquals(0, calls[0]);                       // no embedding call at all
+		assertEquals(31, out.size());
+		assertSame(popupRow, out.get(0));                // popup-first still applied
+		assertSame(small.get(0), out.get(1));            // otherwise page order
+		assertEquals(true, metrics.formatLine().contains("Embed: skipped (<=50)"), metrics.formatLine());
+
+		List<DomElement> big = new java.util.ArrayList<>();
+		for (int i = 0; i < 60; i++) big.add(element("row " + i, false));
+		engine.rankWithCache(big, "goal | step", null);
+		assertEquals(1, calls[0]);                       // larger lists are still ranked
+
+		assertEquals(true, SnapshotEngine.shouldSkipEmbedding(50, 50));
+		assertEquals(false, SnapshotEngine.shouldSkipEmbedding(51, 50));
 	}
 
 	@Test

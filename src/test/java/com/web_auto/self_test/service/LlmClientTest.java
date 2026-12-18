@@ -89,6 +89,26 @@ class LlmClientTest {
 	}
 
 	@Test
+	void parsesPreflightVerdictsAndFailsOpen() {
+		var ok = LlmClient.parsePreflight("{\"ok\":true,\"missing\":[],\"reason\":\"all present\"}");
+		assertTrue(ok.ok());
+		assertTrue(ok.missing().isEmpty());
+
+		var missing = LlmClient.parsePreflight(
+				"```json\n{\"ok\":false,\"missing\":[\"Spring Web\",\" \"],\"reason\":\"not added\"}\n```");
+		assertTrue(!missing.ok());
+		assertEquals(List.of("Spring Web"), missing.missing());
+
+		// ok=false without a list still explains why
+		var noList = LlmClient.parsePreflight("{\"ok\":false,\"reason\":\"Java 17 not selected\"}");
+		assertEquals(List.of("Java 17 not selected"), noList.missing());
+
+		// unreadable output must never block the run
+		assertTrue(LlmClient.parsePreflight("sorry, I cannot help").ok());
+		assertTrue(LlmClient.parsePreflight(null).ok());
+	}
+
+	@Test
 	void emptyPlanIsExhausted() {
 		LlmClient client = new LlmClient();
 		assertTrue(client.isPlanExhausted()); // empty plan

@@ -185,6 +185,63 @@ public class LlmClient {
 		return parseAction(raw);
 	}
 
+	// ── Pre-flight verification ─────────────────────────────────────────────────
+
+	/** Verdict of a pre-flight check. ok=false lists what is missing or wrong. */
+	public record PreflightResult(boolean ok, List<String> missing, String reason) {}
+
+	/**
+	 * One lightweight check before a terminal action (Generate, Submit, Checkout, ...):
+	 * does the visible page satisfy EVERY requirement of the user's goal? Uses the
+	 * executor model with low reasoning. Throws on transport errors (the caller decides).
+	 */
+	public PreflightResult verifyBeforeTerminal(String goal, String actionLabel, String pageState,
+			List<String> selectedLabels, List<String> executionHistory) throws Exception {
+		String prompt = """
+				You verify a web automation run right before it clicks a final button.
+
+				USER GOAL: %s
+				BUTTON ABOUT TO BE CLICKED: %s
+
+				PAGE STATE:
+				%s
+
+				Currently selected/checked elements: %s
+				Recent actions: %s
+
+				Compare the USER GOAL with what the page visibly shows. List every requirement of the goal
+				(items, versions, options, values, names) that is missing or wrong on the page. Only report what
+				the page evidence contradicts or lacks; do not invent requirements the goal does not state.
+
+				Return ONLY valid JSON:
+				{"ok": true, "missing": [], "reason": "one short sentence"}
+				or
+				{"ok": false, "missing": ["Spring Web dependency"], "reason": "one short sentence"}
+				""".formatted(goal, actionLabel, pageState,
+				selectedLabels == null || selectedLabels.isEmpty() ? "None" : String.join(", ", selectedLabels),
+				recentHistory(executionHistory));
+		return parsePreflight(callLlm(prompt, llmModel, "low"));
+	}
+
+	/**
+	 * Parses the pre-flight verdict. Anything unreadable counts as ok: a broken
+	 * verifier must never block the run.
+	 */
+	static PreflightResult parsePreflight(String raw) {
+		try {
+			JsonNode node = new ObjectMapper().readTree(extractJson(raw));
+			List<String> missing = new ArrayList<>();
+			node.path("missing").forEach(m -> {
+				if (!m.asText("").isBlank()) missing.add(m.asText().trim());
+			});
+			boolean ok = node.path("ok").asBoolean(missing.isEmpty());
+			if (!ok && missing.isEmpty()) missing.add(node.path("reason").asText("requirement not met"));
+			return new PreflightResult(ok, ok ? List.of() : missing, node.path("reason").asText(""));
+		} catch (Exception e) {
+			return new PreflightResult(true, List.of(), "unparseable verifier output");
+		}
+	}
+
 	/** Parses executor JSON and translates the short ID back to the real UUID. */
 	AgentAction parseAction(String raw) throws Exception {
 		AgentAction action = mapper.readValue(raw, AgentAction.class);
@@ -542,6 +599,11 @@ public class LlmClient {
 				18. If an unintended full-screen navigation drawer, sidebar menu, or promotional overlay (with a close button
 				    like '×', 'Close', or 'Dismiss') covers the main form or content, immediately click its close button or
 				    press 'Escape' ({"action":"press","value":"Escape","step_status":"in_progress"}) before continuing.
+				19. Before clicking a checkbox, dependency, tag, or option to add/select it, check the current page state and
+				    action history. If that exact item was already added/selected in an earlier step (even during a previous
+				    plan step), do NOT click it again (which would toggle it off)—return
+				    {"action":"none","step_status":"already_done"} instead. Elements with "selected": true, items named in
+				    PAGE STATE, and earlier "click"/"verified" entries in Recent history all count as already added.
 
 				step_status: Set step_status to 'final' whenever your action completes the CURRENT PLAN STEP (such as typing
 				into a search box that auto-submits, or clicking a link/button that opens the next page). Only use

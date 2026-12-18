@@ -423,6 +423,7 @@ public class SnapshotEngine {
      * Screenshots up to {@code count} viewports (scrolling by one viewport height from
      * the top), runs Mirage on them in parallel and tags each detection with the
      * scroll offset of its screenshot. The original scroll position is always restored.
+     * Mirage runs on the screenshots one after another (see below).
      */
     private List<DomElement> sweepVisionElements(Page page, int vw, int vh, int count, double originalScrollY) {
         List<byte[]> shots = new ArrayList<>();
@@ -441,14 +442,12 @@ public class SnapshotEngine {
             try { scrollWindowTo(page, originalScrollY); } catch (Exception ignored) {}
         }
 
-        List<java.util.concurrent.CompletableFuture<List<DomElement>>> calls = new ArrayList<>();
-        for (byte[] shot : shots)
-            calls.add(java.util.concurrent.CompletableFuture.supplyAsync(
-                () -> visionClient.detectElements(shot, vw, vh))); // never throws
+        // Sequential on purpose: concurrent requests contend for the local Mirage model
+        // and push each other past the HTTP timeout
         List<DomElement> all = new ArrayList<>();
-        for (int i = 0; i < calls.size(); i++) {
+        for (int i = 0; i < shots.size(); i++) {
             double offset = offsets.get(i);
-            for (DomElement v : calls.get(i).join()) {
+            for (DomElement v : visionClient.detectElements(shots.get(i), vw, vh)) { // never throws
                 v.setCaptureScrollY(offset);
                 double yNow = pageY(v) - originalScrollY; // position in the view the agent is on
                 v.setOffscreen(yNow < 0 || yNow >= vh);
@@ -670,11 +669,35 @@ public class SnapshotEngine {
     private List<DomElement> cachedRanked;
 
     /**
+     * Element lists this small skip the EmbeddingClient: they already fit the ranked
+     * budget. The executor prompt is capped separately (aether.llm.max-elements, 40):
+     * set this to that cap if lists of 41..50 should still be relevance-ordered.
+     */
+    @Value("${aether.embedding.skip-max-elements:50}")
+    int embeddingSkipMax = 50;
+
+    static boolean shouldSkipEmbedding(int size, int skipMax) {
+        return size <= skipMax;
+    }
+
+    /** Page order (popup → visible → off-screen, from the capture script), still popup-first. */
+    static List<DomElement> pageOrder(List<DomElement> elements) {
+        List<Integer> idx = new ArrayList<>();
+        for (int i = 0; i < elements.size(); i++) idx.add(i);
+        return popupFirst(elements, idx, RANKED_LIMIT);
+    }
+
+    /**
      * Embedding ranking, reused when neither the page (element signature) nor the
      * query (goal + current plan step) changed since the last call — e.g. after a
      * rejected action — so no embedding call is made for an identical snapshot.
      */
     synchronized List<DomElement> rankWithCache(List<DomElement> elements, String query, StepMetrics metrics) {
+        // A list that already fits the ranked budget needs no ranking at all
+        if (shouldSkipEmbedding(elements.size(), embeddingSkipMax)) {
+            if (metrics != null) metrics.markEmbeddingSkipped("<=" + embeddingSkipMax);
+            return pageOrder(elements);
+        }
         String key = elementsSignature(elements) + "|" + nullToEmpty(query);
         if (key.equals(cachedRankKey) && cachedRanked != null) {
             if (metrics != null) metrics.markEmbeddingCached();
