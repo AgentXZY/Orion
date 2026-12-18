@@ -255,4 +255,41 @@ class ExecutionLoopServiceTest {
 		assertFalse(ExecutionLoopService.isToggleLike(button));
 		assertFalse(ExecutionLoopService.isToggleLike(null));
 	}
+
+	@Test
+	void popupTriggersSkipPreflightButRealTerminalButtonsDoNot() {
+		String page = "https://tlauncher.org/";
+		var downloadTl = new com.web_auto.self_test.model.DomElement();
+		downloadTl.setTag("a");
+		downloadTl.setText("DOWNLOAD TL");
+		downloadTl.setHref("https://tlauncher.org/#dPopup"); // snapshot stores the resolved href
+		assertTrue(ExecutionLoopService.isTerminalAction(ExecutionLoopService.safetyGateLabel(downloadTl)));
+		assertTrue(ExecutionLoopService.opensPopupInstead(downloadTl, page));
+		assertTrue(ExecutionLoopService.opensPopupInstead(downloadTl, "https://tlauncher.org/#top"));
+
+		var trigger = new com.web_auto.self_test.model.DomElement();
+		trigger.setTag("button");
+		trigger.setText("DOWNLOAD TL");
+		trigger.setOpensPopup(true); // aria-haspopup / data-bs-toggle / raw href="#dPopup"
+		assertTrue(ExecutionLoopService.opensPopupInstead(trigger, page));
+
+		var generate = new com.web_auto.self_test.model.DomElement();
+		generate.setTag("button");
+		generate.setText("GENERATECTRL + ⏎");
+		assertTrue(ExecutionLoopService.isTerminalAction(ExecutionLoopService.safetyGateLabel(generate)));
+		assertFalse(ExecutionLoopService.opensPopupInstead(generate, "https://start.spring.io/"));
+
+		// the real download inside the opened popup still gets the pre-flight check
+		var macDownload = new com.web_auto.self_test.model.DomElement();
+		macDownload.setTag("a");
+		macDownload.setText("Download for macOS");
+		macDownload.setInPopup(true);
+		macDownload.setHref("https://tlauncher.org/download/mac");
+		assertFalse(ExecutionLoopService.opensPopupInstead(macDownload, page));
+		// links to another page's fragment and bare "#" are not popup triggers
+		macDownload.setHref("https://tlauncher.org/other#x");
+		assertFalse(ExecutionLoopService.opensPopupInstead(macDownload, page));
+		macDownload.setHref("https://tlauncher.org/#");
+		assertFalse(ExecutionLoopService.opensPopupInstead(macDownload, page));
+	}
 }

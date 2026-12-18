@@ -226,6 +226,15 @@ public class SnapshotEngine {
                         return true;
                     }
 
+                    // Trigger that opens a popup/modal/menu (raw attributes: el.href is already absolute)
+                    function opensPopup(el) {
+                        const hp = (el.getAttribute('aria-haspopup') || '').toLowerCase();
+                        if (hp && hp !== 'false') return true;
+                        if (el.hasAttribute('data-toggle') || el.hasAttribute('data-bs-toggle')) return true;
+                        const raw = (el.getAttribute('href') || '').trim();
+                        return raw.length > 1 && raw.startsWith('#');
+                    }
+
                     function addElement(el) {
                         // STABLE UID: keep existing data-aether-id if unique,
                         // otherwise assign a fresh UUID. Never use a counter.
@@ -273,6 +282,7 @@ public class SnapshotEngine {
                             inPopup:     inPopup(el),
                             offscreen:   !isInViewport(el),
                             href:        href,
+                            opensPopup:  opensPopup(el),
                             centerX:     rect.left + rect.width  / 2,
                             centerY:     rect.top  + rect.height / 2
                         });

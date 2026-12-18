@@ -84,6 +84,12 @@ public class DomElement {
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
 
+    /** Opens a popup/modal/menu instead of acting itself (aria-haspopup, data-(bs-)toggle, href="#id"). */
+    private boolean opensPopup;
+
+    public boolean isOpensPopup() { return opensPopup; }
+    public void setOpensPopup(boolean opensPopup) { this.opensPopup = opensPopup; }
+
     public String getHref() { return href; }
     public void setHref(String href) { this.href = href; }
 }

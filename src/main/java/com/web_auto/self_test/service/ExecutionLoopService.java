@@ -405,8 +405,12 @@ public class ExecutionLoopService {
 
                 // Pre-flight: before a terminal click (Generate, Submit, Checkout, ...) check that the
                 // page satisfies EVERY requirement of the goal; block + replan if not (capped)
-                if ("click".equals(act)
-                        && isTerminalAction(safetyGateLabel(findElement(action.getUid(), elements)))) {
+                DomElement terminalTarget = "click".equals(act) ? findElement(action.getUid(), elements) : null;
+                if (terminalTarget != null && isTerminalAction(safetyGateLabel(terminalTarget))
+                        && opensPopupInstead(terminalTarget, page.url())) {
+                    System.out.println("[PRE-FLIGHT] Skipped '" + resolveLabel(elements, action.getUid())
+                        .replaceAll("\\s+", " ") + "' (opens popup/modal)");
+                } else if (terminalTarget != null && isTerminalAction(safetyGateLabel(terminalTarget))) {
                     String label = resolveLabel(elements, action.getUid()).replaceAll("\\s+", " ");
                     System.out.println("[PRE-FLIGHT] Checking goal before clicking '" + label + "'");
                     hudStatus(page, "Pre-flight checking…");
@@ -704,6 +708,25 @@ public class ExecutionLoopService {
             boolean targetSelected, boolean targetInPopup, boolean shownOutsidePopup) {
         if (title == null || title.isBlank() || !toggledItems.contains(toggleKey(pageKey, title))) return false;
         return targetSelected || (targetInPopup && shownOutsidePopup);
+    }
+
+    /**
+     * A terminal-sounding label on a trigger that only opens a popup/modal/menu (e.g. tlauncher's
+     * "DOWNLOAD TL", href="#dPopup", which opens "Select platform"): pre-flight must not block it,
+     * or the agent can never open the popup that holds the real final button. Detected from the
+     * element's own attributes (aria-haspopup, data-(bs-)toggle, raw href="#id") or a resolved
+     * href that only adds a fragment to the current page. Note: "popup": true in the element list
+     * means INSIDE an open popup — real final buttons live there, so that flag does not skip.
+     */
+    static boolean opensPopupInstead(DomElement e, String pageUrl) {
+        if (e == null) return false;
+        if (e.isOpensPopup()) return true;
+        String href = e.getHref();
+        if (href == null || pageUrl == null) return false;
+        int hash = href.indexOf('#');
+        if (hash < 0 || hash == href.length() - 1) return false;   // no fragment, or a bare "#"
+        String base = href.substring(0, hash), page = pageUrl.replaceAll("#.*$", "");
+        return base.equals(page) || base.isEmpty();
     }
 
     enum PreflightDecision { PROCEED, BLOCK, PROCEED_AFTER_CAP }
