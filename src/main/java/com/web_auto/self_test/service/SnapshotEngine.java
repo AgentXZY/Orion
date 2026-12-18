@@ -824,6 +824,110 @@ public class SnapshotEngine {
         }
     }
 
+    // ── Live-DOM evidence for the double-toggle guard and the pre-flight check ──
+
+    /** Same popup containers the element capture uses (strong = semantic, weak = floating class names). */
+    private static final String POPUP_JS = """
+        const POPUP_STRONG = '[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],[role="listbox"],[role="menu"]';
+        const POPUP_WEAK = '[class*="dialog"],[class*="modal"],[class*="popover"],[class*="popup"],'
+                         + '[class*="dropdown"],[class*="autocomplete"],[class*="suggest"]';
+        const isRoot = n => n === document.body || n === document.documentElement;
+        const floats = c => { for (let n = c, i = 0; i < 4 && n && !isRoot(n); i++, n = n.parentElement) {
+            const p = getComputedStyle(n).position; if (p === 'fixed' || p === 'absolute') return true; } return false; };
+        const inPopup = el => { const s = el.closest(POPUP_STRONG); if (s && !isRoot(s)) return true;
+            const w = el.closest(POPUP_WEAK); return !!w && !isRoot(w) && floats(w); };
+        """;
+
+    /**
+     * Short title of an element: its first non-empty text line ("Spring Web" for a dependency
+     * row whose second line is a description), else its aria-label. "" if not found. Never throws.
+     */
+    public String itemTitle(Page page, String uid) {
+        if (uid == null || uid.isBlank()) return "";
+        try {
+            Object t = page.evaluate("""
+                uid => {
+                    const el = document.querySelector('[data-aether-id="' + uid + '"]');
+                    if (!el) return '';
+                    const line = (el.innerText || '').split('\\n').map(s => s.trim()).find(Boolean);
+                    return (line || el.getAttribute('aria-label') || '').substring(0, 80);
+                }
+                """, uid);
+            return t == null ? "" : t.toString().trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * True if {@code title} is visible as page text OUTSIDE any open dialog/dropdown (and outside
+     * the agent's own HUD) — e.g. an added dependency listed on the main form while its row is
+     * also shown in the open "Add dependencies" modal. Case/space-insensitive. Never throws.
+     */
+    public boolean isShownOutsidePopups(Page page, String title) {
+        if (title == null || title.isBlank()) return false;
+        try {
+            Object r = page.evaluate("t => {" + POPUP_JS + """
+                    const want = t.replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+                    const parts = [];
+                    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                        const p = n.parentElement;
+                        if (!p || !n.textContent.trim()) continue;
+                        if (p.closest('#aether-overlay-root, script, style, noscript')) continue;
+                        if (!p.getClientRects().length) continue;              // hidden
+                        if (inPopup(p)) continue;
+                        parts.push(n.textContent);
+                    }
+                    return parts.join(' ').replace(/\\s+/g, ' ').toLowerCase().includes(want);
+                }
+                """, title);
+            return Boolean.TRUE.equals(r);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Live values of the visible text fields and native selects, as "label = value"
+     * (e.g. "Group = vinam.test"). Empty fields are skipped; password / card fields are
+     * redacted. Read straight from the DOM, so it reflects what is filled RIGHT NOW. Never throws.
+     */
+    public List<String> liveFieldValues(Page page) {
+        try {
+            String json = (String) page.evaluate("""
+                (() => {
+                    const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                    const SKIP = ['hidden','button','submit','reset','image','checkbox','radio','file'];
+                    const out = [];
+                    for (const el of document.querySelectorAll('input, textarea, select')) {
+                        if (out.length >= 30) break;
+                        if (el.closest('#aether-overlay-root')) continue;
+                        const type = (el.getAttribute('type') || '').toLowerCase();
+                        if (SKIP.includes(type) || !el.getClientRects().length) continue;
+                        let v = el.tagName === 'SELECT'
+                            ? clean(el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].text : el.value)
+                            : clean(el.value);
+                        if (!v) continue;
+                        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                        const id = ((el.name || '') + ' ' + (el.id || '')).toLowerCase();
+                        if (type === 'password' || ac.startsWith('cc-') || /card|cvv|cvc/.test(id)) v = '[REDACTED]';
+                        const label = clean(el.labels && el.labels.length ? el.labels[0].innerText : '')
+                            || clean(el.getAttribute('aria-label')) || clean(el.placeholder)
+                            || clean(el.name) || clean(el.id) || el.tagName.toLowerCase();
+                        out.push(label.substring(0, 50) + ' = ' + v.substring(0, 80));
+                    }
+                    return JSON.stringify(out);
+                })()
+                """);
+            List<String> out = new ArrayList<>();
+            mapper.readTree(json).forEach(n -> out.add(n.asText()));
+            return out;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
     private String nullToEmpty(String s) {
         return s == null ? "" : s;
     }

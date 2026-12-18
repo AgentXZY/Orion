@@ -123,4 +123,17 @@ class LlmClientTest {
 		e.setText(text);
 		return e;
 	}
+
+	@Test
+	void preflightPromptUsesLiveStateOnlyAndIncludesInputValues() {
+		String prompt = LlmClient.buildPreflightPrompt("Spring Boot app with Spring Web, group vinam.test",
+				"GENERATE", "Title: Spring Initializr", List.of("Maven", "Java"),
+				List.of("Group = vinam.test", "Artifact = demo", "Package name = vinam.test.demo"));
+		assertTrue(prompt.contains("Group = vinam.test; Artifact = demo; Package name = vinam.test.demo"));
+		assertTrue(prompt.contains("Do NOT rely on any recent actions log"));
+		assertTrue(prompt.contains("Judge ONLY from the live page state"));
+		assertTrue(!prompt.contains("Recent actions:"));
+		assertTrue(LlmClient.buildPreflightPrompt("g", "Submit", "", List.of(), List.of())
+				.contains("Live input field values (label = value): None"));
+	}
 }

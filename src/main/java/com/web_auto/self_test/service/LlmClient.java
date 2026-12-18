@@ -192,35 +192,45 @@ public class LlmClient {
 
 	/**
 	 * One lightweight check before a terminal action (Generate, Submit, Checkout, ...):
-	 * does the visible page satisfy EVERY requirement of the user's goal? Uses the
-	 * executor model with low reasoning. Throws on transport errors (the caller decides).
+	 * does the LIVE page satisfy EVERY requirement of the user's goal? Deliberately gets no
+	 * action history: an earlier "added X" may have been undone by a later toggle, so only the
+	 * current page counts. Uses the executor model and its reasoning effort (default "none")
+	 * so it stays fast. Throws on transport errors (the caller decides).
 	 */
 	public PreflightResult verifyBeforeTerminal(String goal, String actionLabel, String pageState,
-			List<String> selectedLabels, List<String> executionHistory) throws Exception {
-		String prompt = """
+			List<String> selectedLabels, List<String> liveFieldValues) throws Exception {
+		String prompt = buildPreflightPrompt(goal, actionLabel, pageState, selectedLabels, liveFieldValues);
+		return parsePreflight(callLlm(prompt, llmModel, executorReasoningEffort));
+	}
+
+	static String buildPreflightPrompt(String goal, String actionLabel, String pageState,
+			List<String> selectedLabels, List<String> liveFieldValues) {
+		return """
 				You verify a web automation run right before it clicks a final button.
 
 				USER GOAL: %s
 				BUTTON ABOUT TO BE CLICKED: %s
 
-				PAGE STATE:
+				LIVE PAGE STATE (read from the page right now):
 				%s
 
+				Live input field values (label = value): %s
 				Currently selected/checked elements: %s
-				Recent actions: %s
 
-				Compare the USER GOAL with what the page visibly shows. List every requirement of the goal
-				(items, versions, options, values, names) that is missing or wrong on the page. Only report what
-				the page evidence contradicts or lacks; do not invent requirements the goal does not state.
+				Judge ONLY from the live page state above. Do NOT rely on any recent actions log or on what was
+				done earlier: an item that was added may have been removed again, so only what the page shows
+				NOW counts as selected, added or filled. Compare the USER GOAL with this live evidence and list
+				every requirement of the goal (items, versions, options, values, names) that is missing or wrong.
+				Only report what the live evidence contradicts or lacks; do not invent requirements the goal does
+				not state.
 
 				Return ONLY valid JSON:
 				{"ok": true, "missing": [], "reason": "one short sentence"}
 				or
 				{"ok": false, "missing": ["Spring Web dependency"], "reason": "one short sentence"}
 				""".formatted(goal, actionLabel, pageState,
-				selectedLabels == null || selectedLabels.isEmpty() ? "None" : String.join(", ", selectedLabels),
-				recentHistory(executionHistory));
-		return parsePreflight(callLlm(prompt, llmModel, "low"));
+				liveFieldValues == null || liveFieldValues.isEmpty() ? "None" : String.join("; ", liveFieldValues),
+				selectedLabels == null || selectedLabels.isEmpty() ? "None" : String.join(", ", selectedLabels));
 	}
 
 	/**

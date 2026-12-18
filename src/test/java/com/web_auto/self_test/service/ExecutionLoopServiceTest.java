@@ -220,4 +220,39 @@ class ExecutionLoopServiceTest {
 			.equals("Clicking Generate…"));
 		assertTrue(ExecutionLoopService.hudActionText("fill", "x".repeat(80), "y", "").length() < 60);
 	}
+
+	@Test
+	void secondClickOnAddedModalItemIsBlockedAsDoubleToggle() {
+		var row = new com.web_auto.self_test.model.DomElement();
+		row.setTag("div");
+		row.setText("Spring Web | Build web, including RESTful applications");
+		row.setInPopup(true);
+		assertTrue(ExecutionLoopService.isToggleLike(row));
+
+		String page = ExecutionLoopService.pageKey("https://start.spring.io/#!type=maven-project");
+		java.util.Set<String> toggled = new java.util.HashSet<>();
+		// first click: nothing recorded yet -> allowed
+		assertFalse(ExecutionLoopService.isDoubleToggle(toggled, page, "Spring Web", false, true, false));
+
+		// Step 8 added it; Steps 10-11 reopen the modal and click it again while the form lists it
+		toggled.add(ExecutionLoopService.toggleKey(page, "Spring Web"));
+		assertTrue(ExecutionLoopService.isDoubleToggle(toggled, page, "spring  web", false, true, true));
+		// a checkbox-like target marked selected counts too
+		assertTrue(ExecutionLoopService.isDoubleToggle(toggled, page, "Spring Web", true, false, false));
+
+		// removed meanwhile (no longer listed outside the modal) -> re-adding is allowed
+		assertFalse(ExecutionLoopService.isDoubleToggle(toggled, page, "Spring Web", false, true, false));
+		// another page / another item -> allowed
+		assertFalse(ExecutionLoopService.isDoubleToggle(toggled, "https://other.site/", "Spring Web", false, true, true));
+		assertFalse(ExecutionLoopService.isDoubleToggle(toggled, page, "Lombok", false, true, true));
+	}
+
+	@Test
+	void plainButtonsAreNotToggleLike() {
+		var button = new com.web_auto.self_test.model.DomElement();
+		button.setTag("button");
+		button.setText("ADD DEPENDENCIES");
+		assertFalse(ExecutionLoopService.isToggleLike(button));
+		assertFalse(ExecutionLoopService.isToggleLike(null));
+	}
 }

@@ -3,8 +3,10 @@ package com.web_auto.self_test.service;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 
@@ -188,6 +190,7 @@ public class ExecutionLoopService {
             String lastClickedUid      = "";
             int    sameClickCount      = 0;
             String lastActionKey       = "";     // last effective action, for the repeated-fill guard
+            Set<String> toggledItems   = new HashSet<>(); // pageKey|title of popup/toggle items clicked
 
             for (int step = 1; step <= maxSteps; step++) {
 
@@ -378,6 +381,28 @@ public class ExecutionLoopService {
                     continue;
                 }
 
+                // Double-toggle guard: clicking an already-added popup/toggle item again would remove it.
+                // Deterministic: earlier effective click on the same page + still selected/listed now.
+                DomElement clickTarget = "click".equals(act) ? findElement(action.getUid(), elements) : null;
+                String toggleTitle = isToggleLike(clickTarget) ? snapshotEngine.itemTitle(page, action.getUid()) : "";
+                if (!toggleTitle.isBlank() && isDoubleToggle(toggledItems, pageKey(page.url()), toggleTitle,
+                        clickTarget.isSelected(), clickTarget.isInPopup(),
+                        clickTarget.isInPopup() && snapshotEngine.isShownOutsidePopups(page, toggleTitle))) {
+                    String done = llmClient.getCurrentPlanStep();
+                    System.out.println("🛑 Prevented double-toggle on '" + toggleTitle + "' (already selected)");
+                    hudStatus(page, "Already added ✓ " + toggleTitle);
+                    llmClient.advancePlanStep();
+                    executionHistory.add("verified: " + done + " ('" + toggleTitle
+                        + "' already selected — second click prevented)");
+                    lastResult = "Step judged already achieved: '" + toggleTitle + "' is already selected;"
+                        + " clicking it again would remove it";
+                    consecutiveFailures = 0;
+                    sameClickCount = 0;
+                    lastClickedUid = "";
+                    lastActionKey  = "";
+                    continue;
+                }
+
                 // Pre-flight: before a terminal click (Generate, Submit, Checkout, ...) check that the
                 // page satisfies EVERY requirement of the goal; block + replan if not (capped)
                 if ("click".equals(act)
@@ -388,8 +413,9 @@ public class ExecutionLoopService {
                     LlmClient.PreflightResult verdict = null;
                     long preflightStart = System.nanoTime();
                     try {
-                        verdict = llmClient.verifyBeforeTerminal(goal, label, pageState,
-                            selectedLabels(elements), executionHistory);
+                        // Live evidence only: fresh page state + field values, no action history
+                        verdict = llmClient.verifyBeforeTerminal(goal, label, snapshotEngine.capturePageState(page),
+                            selectedLabels(elements), snapshotEngine.liveFieldValues(page));
                     } catch (Exception e) {
                         System.out.println("⚠️  Pre-flight check failed (" + shortMessage(e) + ") — proceeding");
                     } finally {
@@ -509,6 +535,7 @@ public class ExecutionLoopService {
                             + (pageChanged ? " (page changed)" : " (no visible page change)");
                         System.out.println("✅ " + historyEntry);
                         lastActionKey = actionKey(act, action.getUid(), action.getValue());
+                        if (!toggleTitle.isBlank()) toggledItems.add(toggleKey(pageKey(urlBefore), toggleTitle));
 
                         // After typing: tell the executor what the field's suggestion list shows
                         // (not for vision fills: Enter was already pressed)
@@ -643,6 +670,40 @@ public class ExecutionLoopService {
         if (label == null) return false;
         String l = label.replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
         return TERMINAL_KEYWORDS.stream().anyMatch(l::contains);
+    }
+
+    // ── Double-toggle guard ──────────────────────────────────────────────────
+
+    private static final List<String> TOGGLE_ROLES = List.of("checkbox", "switch", "option", "menuitemcheckbox");
+
+    /** Items whose second click undoes the first: popup rows (dependency pickers), checkboxes, switches. */
+    static boolean isToggleLike(DomElement e) {
+        if (e == null || isVisionElement(e)) return false;
+        String role = e.getRole() == null ? "" : e.getRole().toLowerCase(java.util.Locale.ROOT);
+        String type = e.getType() == null ? "" : e.getType().toLowerCase(java.util.Locale.ROOT);
+        return e.isInPopup() || TOGGLE_ROLES.contains(role) || "checkbox".equals(type);
+    }
+
+    /** Page identity for the guard: URL without query/fragment (SPA state changes keep it). */
+    static String pageKey(String url) {
+        if (url == null) return "";
+        return url.replaceAll("[?#].*$", "");
+    }
+
+    static String toggleKey(String pageKey, String title) {
+        return pageKey + "|" + title.replaceAll("\\s+", " ").trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * True when clicking this item would toggle it OFF: it was already clicked effectively on the
+     * same page AND the live page still shows it as chosen — the element is marked selected, or
+     * (popup row) its title is listed on the page outside the popup, as added dependencies are.
+     * Without that live evidence (it was removed meanwhile) the click is allowed.
+     */
+    static boolean isDoubleToggle(Set<String> toggledItems, String pageKey, String title,
+            boolean targetSelected, boolean targetInPopup, boolean shownOutsidePopup) {
+        if (title == null || title.isBlank() || !toggledItems.contains(toggleKey(pageKey, title))) return false;
+        return targetSelected || (targetInPopup && shownOutsidePopup);
     }
 
     enum PreflightDecision { PROCEED, BLOCK, PROCEED_AFTER_CAP }
