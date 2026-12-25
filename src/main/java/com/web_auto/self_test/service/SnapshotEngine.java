@@ -539,6 +539,11 @@ public class SnapshotEngine {
      * verify outcomes ("item added to cart", "results for ...") instead of guessing.
      */
     public String capturePageState(Page page) {
+        return capturePageState(page, PAGE_TEXT_LIMIT);
+    }
+
+    /** Same as {@link #capturePageState(Page)} with a custom visible-text cap (pre-flight reads more). */
+    public String capturePageState(Page page, int textLimit) {
         try {
             String json = (String) page.evaluate("""
                 (() => {
@@ -556,7 +561,7 @@ public class SnapshotEngine {
             """);
             var node = mapper.readTree(json);
             String text = node.path("text").asText("");
-            if (text.length() > PAGE_TEXT_LIMIT) text = text.substring(0, PAGE_TEXT_LIMIT) + "...";
+            if (text.length() > textLimit) text = text.substring(0, textLimit) + "...";
 
             StringBuilder sb = new StringBuilder();
             sb.append("Title: ").append(node.path("title").asText("")).append('\n');
@@ -926,6 +931,68 @@ public class SnapshotEngine {
                             || clean(el.getAttribute('aria-label')) || clean(el.placeholder)
                             || clean(el.name) || clean(el.id) || el.tagName.toLowerCase();
                         out.push(label.substring(0, 50) + ' = ' + v.substring(0, 80));
+                    }
+                    return JSON.stringify(out);
+                })()
+                """);
+            List<String> out = new ArrayList<>();
+            mapper.readTree(json).forEach(n -> out.add(n.asText()));
+            return out;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    /**
+     * Checked options read straight from the DOM, as "Group = Option" (e.g. "Spring Boot = 4.0.11",
+     * "Language = Java"): native radios/checkboxes and ARIA radio/checkbox/switch controls with
+     * aria-checked="true". The group name comes from the fieldset legend, the radiogroup's label,
+     * or the nearest short label-like sibling of an ancestor (start.spring.io's "Spring Boot" label).
+     * Never throws; empty when nothing is checked.
+     */
+    public List<String> liveSelections(Page page) {
+        try {
+            String json = (String) page.evaluate("""
+                (() => {
+                    const clean = s => (s || '').replace(/\\s+/g, ' ').trim();
+                    const vis = n => !!n && n.getClientRects().length > 0;
+                    const shortText = n => { const t = clean(n.innerText);
+                        return t && t.length <= 40 && !n.querySelector('input,select,textarea,[role="radio"],[role="checkbox"]') ? t : ''; };
+                    function groupName(el) {
+                        const fs = el.closest('fieldset');
+                        if (fs) { const lg = fs.querySelector('legend'); if (lg && clean(lg.innerText)) return clean(lg.innerText); }
+                        const rg = el.closest('[role="radiogroup"],[role="group"]');
+                        if (rg) {
+                            const al = clean(rg.getAttribute('aria-label'));
+                            if (al) return al;
+                            const lb = rg.getAttribute('aria-labelledby');
+                            const ln = lb && document.getElementById(lb.split(' ')[0]);
+                            if (ln && clean(ln.innerText)) return clean(ln.innerText);
+                        }
+                        let n = el;
+                        for (let i = 0; i < 6 && n && n !== document.body; i++, n = n.parentElement) {
+                            const prev = n.previousElementSibling;
+                            if (prev) { const t = shortText(prev); if (t) return t; }
+                        }
+                        return '';
+                    }
+                    const out = [];
+                    const push = (el, labelEl, option) => {
+                        if (out.length >= 40 || el.closest('#aether-overlay-root')) return;
+                        if (!vis(el) && !vis(labelEl)) return;
+                        option = clean(option).substring(0, 60);
+                        if (!option) return;
+                        const g = groupName(el).substring(0, 40);
+                        const entry = g && g.toLowerCase() !== option.toLowerCase() ? g + ' = ' + option : option;
+                        if (!out.includes(entry)) out.push(entry);
+                    };
+                    for (const el of document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')) {
+                        const lab = (el.labels && el.labels[0]) || el.closest('label');
+                        push(el, lab, (lab && lab.innerText) || el.getAttribute('aria-label') || el.value);
+                    }
+                    for (const el of document.querySelectorAll(
+                            '[role="radio"][aria-checked="true"],[role="checkbox"][aria-checked="true"],[role="switch"][aria-checked="true"]')) {
+                        push(el, el, el.getAttribute('aria-label') || el.innerText);
                     }
                     return JSON.stringify(out);
                 })()

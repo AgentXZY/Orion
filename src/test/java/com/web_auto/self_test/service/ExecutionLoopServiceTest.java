@@ -292,4 +292,92 @@ class ExecutionLoopServiceTest {
 		macDownload.setHref("https://tlauncher.org/#");
 		assertFalse(ExecutionLoopService.opensPopupInstead(macDownload, page));
 	}
+
+	// ── Pre-flight cross-check: start.spring.io false positives ──
+
+	private static final String SPRING_GOAL = "On start.spring.io create a Maven project in Java with Spring Boot 4.0.11,"
+		+ " group vinam.test, artifact demo, and add the Spring Web and Lombok dependencies, then generate it";
+
+	/** Live DOM evidence of a correctly configured page (Java 25 is the site default). */
+	private static final java.util.List<String> SPRING_OK_EVIDENCE = java.util.List.of(
+		"Project = Maven", "Language = Java", "Spring Boot = 4.0.11", "Packaging = Jar",
+		"Configuration = Properties", "Java = 25",
+		"Group = vinam.test", "Artifact = demo", "Package name = vinam.test.demo",
+		"spring web", "lombok");
+
+	@Test
+	void preflightFalsePositiveWrongBootVersionIsDropped() {
+		var still = ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Boot version is 4.2.2 instead of 4.0.11"), SPRING_OK_EVIDENCE);
+		assertTrue(still.isEmpty(), still.toString());
+		// phrased without the requested value: the goal's value after "Boot" is checked instead
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Boot 4.2.2 is selected"), SPRING_OK_EVIDENCE).isEmpty());
+	}
+
+	@Test
+	void preflightFalsePositiveAddedDependenciesAreDropped() {
+		var still = ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Web dependency", "Lombok", "Spring Web and Lombok dependencies not added"),
+			SPRING_OK_EVIDENCE);
+		assertTrue(still.isEmpty(), still.toString());
+	}
+
+	@Test
+	void preflightUnrequestedJavaDefaultIsDropped() {
+		var still = ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Java 25 selected", "Java version 25"), SPRING_OK_EVIDENCE);
+		assertTrue(still.isEmpty(), still.toString());
+	}
+
+	@Test
+	void preflightGenuinelyMissingRequestedSettingsStillBlock() {
+		java.util.List<String> wrongPage = java.util.List.of(
+			"Project = Maven", "Language = Java", "Spring Boot = 4.2.2", "Java = 25",
+			"Group = vinam.test", "spring web"); // wrong version, Lombok not added
+		var missing = java.util.List.of("Spring Boot 4.0.11 not selected", "Lombok dependency");
+		var still = ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL, missing, wrongPage);
+		assertTrue(still.equals(missing), still.toString());
+		// still blocks through the unchanged gate (2-block cap preserved)
+		assertTrue(ExecutionLoopService.preflightDecision(still.isEmpty(), 0, 2)
+			== ExecutionLoopService.PreflightDecision.BLOCK);
+		assertTrue(ExecutionLoopService.preflightDecision(still.isEmpty(), 2, 2)
+			== ExecutionLoopService.PreflightDecision.PROCEED_AFTER_CAP);
+
+		// an explicitly requested Java version that is not selected is NOT treated as a default
+		String java17Goal = "Spring Boot 4.0.11 project with Java 17 and Spring Web";
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(java17Goal,
+			java.util.List.of("Java 25 is selected"), SPRING_OK_EVIDENCE).size() == 1);
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(java17Goal,
+			java.util.List.of("Java 17"), SPRING_OK_EVIDENCE).size() == 1);
+		// wrong group still blocks
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Group is com.example instead of vinam.test"),
+			java.util.List.of("Group = com.example")).size() == 1);
+	}
+
+	@Test
+	void preflightCrossCheckUsesExactNotSubstringMatching() {
+		// 4.0.1 is not 4.0.11
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Boot 4.0.11"), java.util.List.of("Spring Boot = 4.0.1")).size() == 1);
+		// "Spring Web Services" does not confirm "Spring Web"
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Web dependency"), java.util.List.of("spring web services")).size() == 1);
+		// no evidence -> nothing is dropped except unrequested values
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("Spring Web", "Lombok"), java.util.List.of()).size() == 2);
+		// unparseable or empty items are kept, not silently dropped
+		assertTrue(ExecutionLoopService.unresolvedPreflightMissing(SPRING_GOAL,
+			java.util.List.of("???"), SPRING_OK_EVIDENCE).size() == 1);
+	}
+
+	@Test
+	void toggledTitlesAreScopedToThePage() {
+		var toggled = new java.util.HashSet<String>();
+		toggled.add(ExecutionLoopService.toggleKey("https://start.spring.io/", "Spring Web"));
+		toggled.add(ExecutionLoopService.toggleKey("https://other.site/", "Lombok"));
+		assertTrue(ExecutionLoopService.toggledTitles(toggled, "https://start.spring.io/")
+			.equals(java.util.List.of("spring web")));
+	}
 }

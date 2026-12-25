@@ -416,14 +416,37 @@ public class ExecutionLoopService {
                     hudStatus(page, "Pre-flight checking…");
                     LlmClient.PreflightResult verdict = null;
                     long preflightStart = System.nanoTime();
+                    // Live evidence only (no action history): read straight from the DOM right now
+                    List<String> liveFields     = snapshotEngine.liveFieldValues(page);
+                    List<String> liveSelections = snapshotEngine.liveSelections(page);
+                    List<String> confirmedItems = new ArrayList<>();
+                    for (String title : toggledTitles(toggledItems, pageKey(page.url())))
+                        if (snapshotEngine.isShownOutsidePopups(page, title)) confirmedItems.add(title);
                     try {
-                        // Live evidence only: fresh page state + field values, no action history
-                        verdict = llmClient.verifyBeforeTerminal(goal, label, snapshotEngine.capturePageState(page),
-                            selectedLabels(elements), snapshotEngine.liveFieldValues(page));
+                        verdict = llmClient.verifyBeforeTerminal(goal, label,
+                            snapshotEngine.capturePageState(page, PREFLIGHT_TEXT_LIMIT), selectedLabels(elements),
+                            liveFields, liveSelections, confirmedItems);
                     } catch (Exception e) {
                         System.out.println("⚠️  Pre-flight check failed (" + shortMessage(e) + ") — proceeding");
                     } finally {
                         recordLlmStage(metrics, stepMetrics, Stage.PREFLIGHT, preflightStart);
+                    }
+                    if (verdict != null && !verdict.ok()) {
+                        // Deterministic cross-check: drop "missing" items the live DOM shows as satisfied
+                        // and items about settings the goal never states (site defaults)
+                        List<String> evidence = new ArrayList<>(liveSelections);
+                        evidence.addAll(liveFields);
+                        evidence.addAll(confirmedItems);
+                        List<String> still = unresolvedPreflightMissing(goal, verdict.missing(), evidence);
+                        if (still.size() < verdict.missing().size()) {
+                            List<String> dropped = new ArrayList<>(verdict.missing());
+                            dropped.removeAll(still);
+                            System.out.println("[PRE-FLIGHT] Dropped false positives (live DOM shows them satisfied"
+                                + " or the goal does not request them): " + dropped);
+                        }
+                        verdict = still.isEmpty()
+                            ? new LlmClient.PreflightResult(true, List.of(), "all reported items verified on the live page")
+                            : new LlmClient.PreflightResult(false, still, verdict.reason());
                     }
                     if (verdict != null) {
                         String missing = String.join(", ", verdict.missing());
@@ -727,6 +750,117 @@ public class ExecutionLoopService {
         if (hash < 0 || hash == href.length() - 1) return false;   // no fragment, or a bare "#"
         String base = href.substring(0, hash), page = pageUrl.replaceAll("#.*$", "");
         return base.equals(page) || base.isEmpty();
+    }
+
+    // ── Pre-flight cross-check (deterministic, exact-token matching) ─────────
+
+    /** Visible-text budget for the pre-flight page state (lower sections such as Dependencies must fit). */
+    static final int PREFLIGHT_TEXT_LIMIT = 6000;
+
+    /** Words that describe a problem rather than name a requirement ("Spring Web dependency missing"). */
+    private static final java.util.Set<String> PREFLIGHT_FILLER = java.util.Set.of(
+        "missing", "not", "no", "wrong", "incorrect", "added", "add", "selected", "select", "chosen", "checked",
+        "included", "present", "set", "is", "are", "was", "were", "be", "been", "has", "have", "the", "a", "an",
+        "of", "to", "in", "on", "as", "for", "instead", "but", "currently", "page", "list", "item", "items",
+        "dependency", "dependencies", "version", "option", "value", "field", "should", "expected", "requested",
+        "required", "shows", "shown", "it", "its", "with", "and", "or", "=", "-", "found");
+
+    /** Lowercase; keep letters, digits and . + # - inside tokens; everything else separates tokens. */
+    static List<String> preflightTokens(String s) {
+        List<String> out = new ArrayList<>();
+        if (s == null) return out;
+        for (String t : s.toLowerCase(java.util.Locale.ROOT).split("[^a-z0-9.+#-]+")) {
+            t = t.replaceAll("^[.\\-]+|[.\\-]+$", ""); // sentence punctuation, not 4.0.11's dots
+            if (!t.isEmpty()) out.add(t);
+        }
+        return out;
+    }
+
+    /** Value-like token: has a digit or an inner dot (4.0.11, 25, vinam.test). */
+    private static boolean isSpecificToken(String t) {
+        return t.matches(".*\\d.*") || t.matches("[a-z0-9]+(\\.[a-z0-9]+)+");
+    }
+
+    private static String fillerFreePhrase(List<String> tokens) {
+        return String.join(" ", tokens.stream().filter(t -> !PREFLIGHT_FILLER.contains(t)).toList());
+    }
+
+    /**
+     * Cross-checks the verifier's "missing" list against live DOM evidence ("Group = Option",
+     * "Label = value", confirmed item titles) and returns only the items still unresolved.
+     * Matching is exact on normalized tokens/phrases — never substring ("4.0.1" ≠ "4.0.11",
+     * "Spring Web" ≠ "Spring Web Services"). Per item (split on , ; and "and"), each part:
+     * <ul>
+     * <li>required values = its value-like tokens that the goal also contains, plus the value the goal
+     *     gives right after a setting word the part names ("Spring Boot 4.2.2" → goal "boot 4.0.11"
+     *     → 4.0.11). Resolved iff every required value is an exact token of the live evidence;</li>
+     * <li>value-like tokens but no required value → the goal never asks for it (a site default such
+     *     as "Java 25") → resolved;</li>
+     * <li>no value-like tokens → its filler-free phrase must equal a filler-free evidence value
+     *     ("Spring Web dependency" ↔ confirmed "Spring Web").</li>
+     * </ul>
+     * Anything unresolved stays, so a genuinely missing requested setting still blocks.
+     */
+    static List<String> unresolvedPreflightMissing(String goal, List<String> missing, List<String> evidence) {
+        List<String> goalTokens = preflightTokens(goal);
+        java.util.Set<String> evidenceTokens = new java.util.HashSet<>();
+        java.util.Set<String> evidencePhrases = new java.util.HashSet<>();
+        for (String e : evidence == null ? List.<String>of() : evidence) {
+            int eq = e.indexOf(" = ");
+            String value = eq >= 0 ? e.substring(eq + 3) : e;
+            List<String> vt = preflightTokens(value);
+            evidenceTokens.addAll(vt);
+            if (!vt.isEmpty()) {
+                evidencePhrases.add(String.join(" ", vt));
+                evidencePhrases.add(fillerFreePhrase(vt));
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (String item : missing == null ? List.<String>of() : missing) {
+            boolean resolved = true;
+            for (String rawPart : item.split("[,;]|\\band\\b")) {
+                List<String> tokens = preflightTokens(rawPart);
+                if (tokens.isEmpty()) continue;
+                if (!partResolved(tokens, goalTokens, evidenceTokens, evidencePhrases)) { resolved = false; break; }
+            }
+            if (!resolved || preflightTokens(item).isEmpty()) out.add(item);
+        }
+        return out;
+    }
+
+    private static boolean partResolved(List<String> tokens, List<String> goalTokens,
+            java.util.Set<String> evidenceTokens, java.util.Set<String> evidencePhrases) {
+        java.util.Set<String> required = new java.util.LinkedHashSet<>();
+        boolean hasSpecific = false;
+        for (String t : tokens) {
+            if (isSpecificToken(t)) {
+                hasSpecific = true;
+                if (goalTokens.contains(t)) required.add(t);
+            } else if (!PREFLIGHT_FILLER.contains(t)) {
+                // the goal's value for this setting: first non-filler token after the word, if value-like
+                for (int i = 0; i < goalTokens.size(); i++) {
+                    if (!goalTokens.get(i).equals(t)) continue;
+                    for (int j = i + 1; j < goalTokens.size() && j <= i + 3; j++) {
+                        String next = goalTokens.get(j);
+                        if (PREFLIGHT_FILLER.contains(next)) continue;
+                        if (isSpecificToken(next)) required.add(next);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!required.isEmpty()) return evidenceTokens.containsAll(required);
+        if (hasSpecific) return true; // values the goal never asks for: a site default
+        String phrase = fillerFreePhrase(tokens);
+        return !phrase.isEmpty() && evidencePhrases.contains(phrase);
+    }
+
+    /** Titles of popup/toggle items clicked on this page (normalized, from the double-toggle record). */
+    static List<String> toggledTitles(java.util.Set<String> toggledItems, String pageKey) {
+        String prefix = pageKey + "|";
+        List<String> out = new ArrayList<>();
+        for (String k : toggledItems) if (k.startsWith(prefix)) out.add(k.substring(prefix.length()));
+        return out;
     }
 
     enum PreflightDecision { PROCEED, BLOCK, PROCEED_AFTER_CAP }

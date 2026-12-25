@@ -198,13 +198,16 @@ public class LlmClient {
 	 * so it stays fast. Throws on transport errors (the caller decides).
 	 */
 	public PreflightResult verifyBeforeTerminal(String goal, String actionLabel, String pageState,
-			List<String> selectedLabels, List<String> liveFieldValues) throws Exception {
-		String prompt = buildPreflightPrompt(goal, actionLabel, pageState, selectedLabels, liveFieldValues);
+			List<String> selectedLabels, List<String> liveFieldValues, List<String> liveSelections,
+			List<String> confirmedItems) throws Exception {
+		String prompt = buildPreflightPrompt(goal, actionLabel, pageState, selectedLabels, liveFieldValues,
+				liveSelections, confirmedItems);
 		return parsePreflight(callLlm(prompt, llmModel, executorReasoningEffort));
 	}
 
 	static String buildPreflightPrompt(String goal, String actionLabel, String pageState,
-			List<String> selectedLabels, List<String> liveFieldValues) {
+			List<String> selectedLabels, List<String> liveFieldValues, List<String> liveSelections,
+			List<String> confirmedItems) {
 		return """
 				You verify a web automation run right before it clicks a final button.
 
@@ -215,14 +218,20 @@ public class LlmClient {
 				%s
 
 				Live input field values (label = value): %s
+				Live checked options, read from the DOM (group = option): %s
+				Items confirmed listed on the page right now (e.g. added dependencies): %s
 				Currently selected/checked elements: %s
 
 				Judge ONLY from the live page state above. Do NOT rely on any recent actions log or on what was
 				done earlier: an item that was added may have been removed again, so only what the page shows
-				NOW counts as selected, added or filled. Compare the USER GOAL with this live evidence and list
-				every requirement of the goal (items, versions, options, values, names) that is missing or wrong.
-				Only report what the live evidence contradicts or lacks; do not invent requirements the goal does
-				not state.
+				NOW counts as selected, added or filled. The live checked options and confirmed items are
+				authoritative: "Spring Boot = 4.0.11" means 4.0.11 IS selected even though other versions are also
+				listed in the page text, and a confirmed item IS added.
+				Compare the USER GOAL with this live evidence and list every requirement of the goal (items,
+				versions, options, values, names) that is missing or wrong. Only requirements EXPLICITLY stated in
+				the USER GOAL count: a site default the goal does not mention (e.g. a Java version, packaging or
+				configuration format when the goal names none) is never missing or wrong — do not report it.
+				Only report what the live evidence contradicts or lacks.
 
 				Return ONLY valid JSON:
 				{"ok": true, "missing": [], "reason": "one short sentence"}
@@ -230,6 +239,8 @@ public class LlmClient {
 				{"ok": false, "missing": ["Spring Web dependency"], "reason": "one short sentence"}
 				""".formatted(goal, actionLabel, pageState,
 				liveFieldValues == null || liveFieldValues.isEmpty() ? "None" : String.join("; ", liveFieldValues),
+				liveSelections == null || liveSelections.isEmpty() ? "None" : String.join("; ", liveSelections),
+				confirmedItems == null || confirmedItems.isEmpty() ? "None" : String.join(", ", confirmedItems),
 				selectedLabels == null || selectedLabels.isEmpty() ? "None" : String.join(", ", selectedLabels));
 	}
 
