@@ -1,4 +1,4 @@
-package com.web_auto.self_test.model;
+package com.web_auto.orion.model;
 
 public class DomElement {
 

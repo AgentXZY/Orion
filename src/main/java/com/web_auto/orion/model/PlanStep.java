@@ -1,4 +1,4 @@
-package com.web_auto.self_test.model;
+package com.web_auto.orion.model;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;

@@ -1,4 +1,4 @@
-package com.web_auto.self_test.service;
+package com.web_auto.orion.service;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -11,9 +11,9 @@ import org.springframework.stereotype.Service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
-import com.web_auto.self_test.model.DomElement;
-import com.web_auto.self_test.model.RunMetrics.Stage;
-import com.web_auto.self_test.model.RunMetrics.StepMetrics;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.model.RunMetrics.Stage;
+import com.web_auto.orion.model.RunMetrics.StepMetrics;
 
 /**
  * SnapshotEngine v2 — two critical fixes:

@@ -1,4 +1,4 @@
-package com.web_auto.self_test.service;
+package com.web_auto.orion.service;
 
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
@@ -16,7 +16,7 @@ import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.web_auto.self_test.model.DomElement;
+import com.web_auto.orion.model.DomElement;
 
 /**
  * Client for the local Cactus Mirage vision server. Sends a viewport screenshot

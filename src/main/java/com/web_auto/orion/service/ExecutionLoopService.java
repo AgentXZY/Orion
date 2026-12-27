@@ -1,4 +1,4 @@
-package com.web_auto.self_test.service;
+package com.web_auto.orion.service;
 
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -19,11 +19,11 @@ import com.microsoft.playwright.Download;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
-import com.web_auto.self_test.model.AgentAction;
-import com.web_auto.self_test.model.DomElement;
-import com.web_auto.self_test.model.RunMetrics;
-import com.web_auto.self_test.model.RunMetrics.Stage;
-import com.web_auto.self_test.model.RunMetrics.StepMetrics;
+import com.web_auto.orion.model.AgentAction;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.model.RunMetrics;
+import com.web_auto.orion.model.RunMetrics.Stage;
+import com.web_auto.orion.model.RunMetrics.StepMetrics;
 
 @Service
 public class ExecutionLoopService {

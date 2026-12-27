@@ -8,9 +8,10 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.web_auto.self_test.model.AgentAction;
-import com.web_auto.self_test.model.DomElement;
-import com.web_auto.self_test.model.PlanStep;
+import com.web_auto.orion.model.AgentAction;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.model.PlanStep;
+import com.web_auto.orion.service.LlmClient;
 
 /** Pure unit tests: no Spring context, no network, no browser. */
 class LlmClientTest {

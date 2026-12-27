@@ -7,8 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
-import com.web_auto.self_test.model.RunMetrics.Stage;
-import com.web_auto.self_test.model.RunMetrics.StepMetrics;
+import com.web_auto.orion.model.RunMetrics;
+import com.web_auto.orion.model.RunMetrics.Stage;
+import com.web_auto.orion.model.RunMetrics.StepMetrics;
 
 /** Pure unit tests for latency telemetry (deterministic clock values). */
 class RunMetricsTest {

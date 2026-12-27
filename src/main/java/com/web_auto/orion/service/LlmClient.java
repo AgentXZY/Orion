@@ -1,4 +1,4 @@
-package com.web_auto.self_test.service;
+package com.web_auto.orion.service;
 
 import java.io.IOException;
 import java.net.URI;
@@ -17,9 +17,9 @@ import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.web_auto.self_test.model.AgentAction;
-import com.web_auto.self_test.model.DomElement;
-import com.web_auto.self_test.model.PlanStep;
+import com.web_auto.orion.model.AgentAction;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.model.PlanStep;
 
 /**
  * LlmClient v4 — planner + executor with a feedback loop.

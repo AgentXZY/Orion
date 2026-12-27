@@ -1,4 +1,4 @@
-package com.web_auto.self_test.service;
+package com.web_auto.orion.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;

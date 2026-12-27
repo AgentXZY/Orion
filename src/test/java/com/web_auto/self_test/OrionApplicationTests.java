@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 
 @SpringBootTest(properties = "aether.runner.enabled=false")
-class SeltTestApplicationTests {
+class OrionApplicationTests {
 
 	@Test
 	void contextLoads() {

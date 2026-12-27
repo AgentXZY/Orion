@@ -9,10 +9,10 @@
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.webautomation</groupId>
-	<artifactId>selt_test</artifactId>
+	<artifactId>orion</artifactId>
 	<version>0.0.1-SNAPSHOT</version>
-	<name/>
-	<description/>
+	<name>Orion</name>
+	<description>AI-powered browser automation and intelligent element identification</description>
 	<url/>
 	<licenses>
 		<license/>

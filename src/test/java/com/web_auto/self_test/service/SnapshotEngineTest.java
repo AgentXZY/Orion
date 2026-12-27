@@ -7,7 +7,11 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
-import com.web_auto.self_test.model.DomElement;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.service.EmbeddingClient;
+import com.web_auto.orion.service.LlmClient;
+import com.web_auto.orion.service.SnapshotEngine;
+import com.web_auto.orion.service.VisionClient;
 
 /** Pure unit tests for snapshot ranking (no browser, no network). */
 class SnapshotEngineTest {
@@ -156,13 +160,13 @@ class SnapshotEngineTest {
 		java.util.function.Supplier<List<DomElement>> page = () -> List.of(
 				centered(element("Search", false), 10, 10), centered(element("Login", false), 50, 10));
 
-		var m1 = new com.web_auto.self_test.model.RunMetrics().startStep(1);
+		var m1 = new com.web_auto.orion.model.RunMetrics().startStep(1);
 		List<DomElement> first = engine.rankWithCache(page.get(), "goal | step 1", m1);
 		assertEquals(1, calls[0]);
 		assertEquals(false, m1.isEmbeddingCached());
 
 		// identical snapshot (fresh objects, e.g. after a rejected action) + same step → cache hit
-		var m2 = new com.web_auto.self_test.model.RunMetrics().startStep(2);
+		var m2 = new com.web_auto.orion.model.RunMetrics().startStep(2);
 		List<DomElement> second = engine.rankWithCache(page.get(), "goal | step 1", m2);
 		assertEquals(1, calls[0]);
 		assertEquals(true, m2.isEmbeddingCached());
@@ -199,7 +203,7 @@ class SnapshotEngineTest {
 		DomElement popupRow = element("popup row", true);
 		small.add(popupRow);
 
-		var metrics = new com.web_auto.self_test.model.RunMetrics().startStep(1);
+		var metrics = new com.web_auto.orion.model.RunMetrics().startStep(1);
 		List<DomElement> out = engine.rankWithCache(small, "goal | step", metrics);
 		assertEquals(0, calls[0]);                       // no embedding call at all
 		assertEquals(31, out.size());

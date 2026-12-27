@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
+import com.web_auto.orion.service.ExecutionLoopService;
+
 /** Pure unit tests for verification and recovery decisions. */
 class ExecutionLoopServiceTest {
 
@@ -77,16 +79,16 @@ class ExecutionLoopServiceTest {
 
 	@Test
 	void visionElementsAreRecognisedByUidPrefixOrSource() {
-		var byUid = new com.web_auto.self_test.model.DomElement();
+		var byUid = new com.web_auto.orion.model.DomElement();
 		byUid.setUid("vision-123");
 		assertTrue(ExecutionLoopService.isVisionElement(byUid));
 
-		var bySource = new com.web_auto.self_test.model.DomElement();
+		var bySource = new com.web_auto.orion.model.DomElement();
 		bySource.setUid("abc");
 		bySource.setSource("mirage");
 		assertTrue(ExecutionLoopService.isVisionElement(bySource));
 
-		var dom = new com.web_auto.self_test.model.DomElement();
+		var dom = new com.web_auto.orion.model.DomElement();
 		dom.setUid("abc");
 		assertFalse(ExecutionLoopService.isVisionElement(dom)); // source defaults to "dom"
 		assertFalse(ExecutionLoopService.isVisionElement(null));
@@ -144,12 +146,12 @@ class ExecutionLoopServiceTest {
 
 	@Test
 	void safetyGateInspectsTextAriaLabelAndPlaceholder() {
-		var iconButton = new com.web_auto.self_test.model.DomElement();
+		var iconButton = new com.web_auto.orion.model.DomElement();
 		iconButton.setText("→");
 		iconButton.setAriaLabel("Transfer funds");
 		assertTrue(ExecutionLoopService.isSensitiveLabel(ExecutionLoopService.safetyGateLabel(iconButton)));
 
-		var harmless = new com.web_auto.self_test.model.DomElement();
+		var harmless = new com.web_auto.orion.model.DomElement();
 		harmless.setText("Next");
 		assertFalse(ExecutionLoopService.isSensitiveLabel(ExecutionLoopService.safetyGateLabel(harmless)));
 		assertTrue(ExecutionLoopService.safetyGateLabel(null).isEmpty());
@@ -223,7 +225,7 @@ class ExecutionLoopServiceTest {
 
 	@Test
 	void secondClickOnAddedModalItemIsBlockedAsDoubleToggle() {
-		var row = new com.web_auto.self_test.model.DomElement();
+		var row = new com.web_auto.orion.model.DomElement();
 		row.setTag("div");
 		row.setText("Spring Web | Build web, including RESTful applications");
 		row.setInPopup(true);
@@ -249,7 +251,7 @@ class ExecutionLoopServiceTest {
 
 	@Test
 	void plainButtonsAreNotToggleLike() {
-		var button = new com.web_auto.self_test.model.DomElement();
+		var button = new com.web_auto.orion.model.DomElement();
 		button.setTag("button");
 		button.setText("ADD DEPENDENCIES");
 		assertFalse(ExecutionLoopService.isToggleLike(button));
@@ -259,7 +261,7 @@ class ExecutionLoopServiceTest {
 	@Test
 	void popupTriggersSkipPreflightButRealTerminalButtonsDoNot() {
 		String page = "https://tlauncher.org/";
-		var downloadTl = new com.web_auto.self_test.model.DomElement();
+		var downloadTl = new com.web_auto.orion.model.DomElement();
 		downloadTl.setTag("a");
 		downloadTl.setText("DOWNLOAD TL");
 		downloadTl.setHref("https://tlauncher.org/#dPopup"); // snapshot stores the resolved href
@@ -267,20 +269,20 @@ class ExecutionLoopServiceTest {
 		assertTrue(ExecutionLoopService.opensPopupInstead(downloadTl, page));
 		assertTrue(ExecutionLoopService.opensPopupInstead(downloadTl, "https://tlauncher.org/#top"));
 
-		var trigger = new com.web_auto.self_test.model.DomElement();
+		var trigger = new com.web_auto.orion.model.DomElement();
 		trigger.setTag("button");
 		trigger.setText("DOWNLOAD TL");
 		trigger.setOpensPopup(true); // aria-haspopup / data-bs-toggle / raw href="#dPopup"
 		assertTrue(ExecutionLoopService.opensPopupInstead(trigger, page));
 
-		var generate = new com.web_auto.self_test.model.DomElement();
+		var generate = new com.web_auto.orion.model.DomElement();
 		generate.setTag("button");
 		generate.setText("GENERATECTRL + ⏎");
 		assertTrue(ExecutionLoopService.isTerminalAction(ExecutionLoopService.safetyGateLabel(generate)));
 		assertFalse(ExecutionLoopService.opensPopupInstead(generate, "https://start.spring.io/"));
 
 		// the real download inside the opened popup still gets the pre-flight check
-		var macDownload = new com.web_auto.self_test.model.DomElement();
+		var macDownload = new com.web_auto.orion.model.DomElement();
 		macDownload.setTag("a");
 		macDownload.setText("Download for macOS");
 		macDownload.setInPopup(true);

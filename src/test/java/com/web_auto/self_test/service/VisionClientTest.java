@@ -8,7 +8,8 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.web_auto.self_test.model.DomElement;
+import com.web_auto.orion.model.DomElement;
+import com.web_auto.orion.service.VisionClient;
 
 /** Pure unit tests for Mirage response parsing (no network). */
 class VisionClientTest {
