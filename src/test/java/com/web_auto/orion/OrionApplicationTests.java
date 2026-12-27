@@ -1,4 +1,4 @@
-package com.web_auto.self_test;
+package com.web_auto.orion;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
